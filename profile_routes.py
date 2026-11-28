@@ -9,12 +9,15 @@ import sqlite3
 import uuid
 
 from passport_fit import fit_passport   # V107
+from file_storage import (NS_CUSTOM_FILES, NS_SIGNATURES, NS_STAFF_PHOTOS, NS_STUDENT_PHOTOS, StorageError,
+                          validation as fs_valid)   # V149
 from functools import wraps
 
 from flask import (abort, flash, jsonify, redirect, render_template, request, send_from_directory, session, url_for)
 
 import profile_core as pc
 from werkzeug.exceptions import HTTPException
+from db_compat import insert_execute
 
 
 def register_profile_routes(app, h):
@@ -27,6 +30,8 @@ def register_profile_routes(app, h):
     STAFF_PHOTOS_DIR = h["STAFF_PHOTOS_DIR"]
     SIGNATURES_DIR = h["SIGNATURES_DIR"]
     CUSTOM_FILES_DIR = h["CUSTOM_FILES_DIR"]
+    STORAGE = h["STORAGE"]
+    fs_http = h["fs_http"]
     form_teacher_class_ids = h["form_teacher_class_ids"]
     active_role_assignments = h["active_role_assignments"]
     security_event = h["security_event"]
@@ -142,12 +147,17 @@ def register_profile_routes(app, h):
                 return False
         return True
 
-    def cleanup(paths):
-        for p in paths:
+    def cleanup(items):
+        """Remove stored files. Items are (namespace, key) pairs (shared storage) or legacy local paths."""
+        for p in items:
+            if not p:
+                continue
             try:
-                if p and os.path.exists(p):
+                if isinstance(p, tuple):
+                    STORAGE.delete(*p)
+                elif os.path.exists(p):
                     os.remove(p)
-            except OSError:
+            except (OSError, StorageError):
                 pass
 
     # ================================================================== STUDENT PROFILE
@@ -206,21 +216,19 @@ def register_profile_routes(app, h):
                          vals + [sid, student["school_id"]])
             photo_changed = False
             if blob is not None:
-                os.makedirs(STUDENT_PHOTOS_DIR, exist_ok=True)
                 fname = f"student_{sid}_{uuid.uuid4().hex[:8]}.jpg"
-                new_photo_path = os.path.join(STUDENT_PHOTOS_DIR, fname)
-                with open(new_photo_path, "wb") as fh:
-                    fh.write(fit_passport(blob))      # V107: same 4:5 passport frame everywhere
+                STORAGE.put(NS_STUDENT_PHOTOS, fname, fit_passport(blob), "image/jpeg")      # V107: same 4:5 passport frame everywhere
+                new_photo_path = (NS_STUDENT_PHOTOS, fname)
                 conn.execute("UPDATE students SET photo_filename=? WHERE id=?", (fname, sid))
                 if student["photo_filename"]:
-                    old_photo_path = os.path.join(STUDENT_PHOTOS_DIR, student["photo_filename"])
+                    old_photo_path = (NS_STUDENT_PHOTOS, student["photo_filename"])
                 photo_changed = True
             elif form.get("remove_photo") == "1" and student["photo_filename"]:
                 conn.execute("UPDATE students SET photo_filename=NULL WHERE id=?", (sid,))
-                old_photo_path = os.path.join(STUDENT_PHOTOS_DIR, student["photo_filename"])
+                old_photo_path = (NS_STUDENT_PHOTOS, student["photo_filename"])
                 photo_changed = True
             cerr2, written, replaced = pc.save_custom(conn, school_id(), tenant_id(), "student", sid, updates, fields,
-                                                       session.get("user_id"), CUSTOM_FILES_DIR)
+                                                       session.get("user_id"), STORAGE)
             if cerr2:
                 raise sqlite3.IntegrityError("custom unique")
             changes = pc.diff(student, new, keys)
@@ -254,7 +262,7 @@ def register_profile_routes(app, h):
             app.logger.exception("Student profile save failed")
             errors["_form"] = "The profile could not be saved because of a server error. Your entries are kept — please try again."
             return False, errors, echo, cecho
-        cleanup([old_photo_path] + [os.path.join(CUSTOM_FILES_DIR, json.loads(r)["stored"]) for r in replaced if r])
+        cleanup([old_photo_path] + [(NS_CUSTOM_FILES, json.loads(r)["stored"]) for r in replaced if r])
         return True, {}, echo, cecho
 
     def student_form_context(conn, student, mode, echo=None, cecho=None, errors=None):
@@ -313,7 +321,7 @@ def register_profile_routes(app, h):
             conn.close()
         if not student or not student["photo_filename"]:
             return "", 404
-        return send_from_directory(STUDENT_PHOTOS_DIR, student["photo_filename"])
+        return fs_http.serve(STORAGE, NS_STUDENT_PHOTOS, student["photo_filename"])
 
     @app.route("/students/<int:student_id>/profile/edit", methods=["GET", "POST"])
     @login_required()
@@ -401,24 +409,20 @@ def register_profile_routes(app, h):
                          [new[k] for k in keys] + [full_name or target["name"], uid, school_id(), tenant_id()])
             media = {}
             if pblob is not None:
-                os.makedirs(STAFF_PHOTOS_DIR, exist_ok=True)
                 fn = f"staff_{uid}_{uuid.uuid4().hex[:8]}.{pext}"
-                with open(os.path.join(STAFF_PHOTOS_DIR, fn), "wb") as fh:
-                    fh.write(pblob)
-                made.append(os.path.join(STAFF_PHOTOS_DIR, fn))
+                STORAGE.put(NS_STAFF_PHOTOS, fn, pblob, fs_valid.content_type_for_extension(pext))
+                made.append((NS_STAFF_PHOTOS, fn))
                 conn.execute("UPDATE users SET photo_filename=? WHERE id=?", (fn, uid))
                 if target["photo_filename"]:
-                    olds.append(os.path.join(STAFF_PHOTOS_DIR, target["photo_filename"]))
+                    olds.append((NS_STAFF_PHOTOS, target["photo_filename"]))
                 media["passport_photo"] = "changed"
             if sblob is not None:
-                os.makedirs(SIGNATURES_DIR, exist_ok=True)
                 fn = f"signature_{uid}_{uuid.uuid4().hex[:8]}.{sext}"
-                with open(os.path.join(SIGNATURES_DIR, fn), "wb") as fh:
-                    fh.write(sblob)
-                made.append(os.path.join(SIGNATURES_DIR, fn))
+                STORAGE.put(NS_SIGNATURES, fn, sblob, fs_valid.content_type_for_extension(sext))
+                made.append((NS_SIGNATURES, fn))
                 conn.execute("UPDATE users SET signature_filename=? WHERE id=?", (fn, uid))
                 if target["signature_filename"]:
-                    olds.append(os.path.join(SIGNATURES_DIR, target["signature_filename"]))
+                    olds.append((NS_SIGNATURES, target["signature_filename"]))
                 media["signature"] = "changed"
             # Name changes are never silent: previous and new values, who, when, plus a notice to the School Admin.
             old_parts = (target["first_name"], target["surname"], target["other_names"])
@@ -435,7 +439,7 @@ def register_profile_routes(app, h):
                                   f"{target['name']} changed their name to {full_name} on {pc._today().isoformat()}. See the staff profile history."))
                 pc.audit(conn, actor(), "staff_name_changed", "staff", uid, {"name": [target["name"], full_name], "changed_by": session.get("name")}, ip=ip())
             cerr2, written, replaced = pc.save_custom(conn, school_id(), tenant_id(), "staff", uid, updates, fields,
-                                                       session.get("user_id"), CUSTOM_FILES_DIR)
+                                                       session.get("user_id"), STORAGE)
             if cerr2:
                 raise sqlite3.IntegrityError("custom unique")
             changes = pc.diff(target, new, keys)
@@ -459,7 +463,7 @@ def register_profile_routes(app, h):
             app.logger.exception("Staff profile save failed")
             errors["_form"] = "The profile could not be saved because of a server error. Your entries are kept — please try again."
             return False, errors, echo, cecho
-        cleanup(olds + [os.path.join(CUSTOM_FILES_DIR, json.loads(r)["stored"]) for r in replaced if r])
+        cleanup(olds + [(NS_CUSTOM_FILES, json.loads(r)["stored"]) for r in replaced if r])
         if mode == "self":
             session["name"] = full_name or session.get("name")
         return True, {}, echo, cecho
@@ -546,7 +550,7 @@ def register_profile_routes(app, h):
         finally:
             conn.close()
         meta = json.loads(row["value"])
-        return send_from_directory(CUSTOM_FILES_DIR, meta["stored"], as_attachment=True, download_name=meta.get("name") or "file")
+        return fs_http.serve(STORAGE, NS_CUSTOM_FILES, meta["stored"], as_attachment=True, download_name=meta.get("name") or "file")
 
     # ================================================================== CUSTOM FIELD ADMIN
     def admin_only(f):
@@ -688,7 +692,7 @@ def register_profile_routes(app, h):
                     order = int(order_in) if order_in.isdigit() and 0 < int(order_in) < 10000 else nxt
                     try:
                         conn.execute("BEGIN IMMEDIATE")
-                        cur = conn.execute(
+                        cur = insert_execute(conn, 
                             "INSERT INTO custom_fields(school_id,tenant_id,applies_to,field_key,label,description,field_type,is_required,is_unique,is_editable,default_value,is_active,display_order,created_by,created_by_name,updated_by,updated_by_name) "
                             "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                             (school_id(), tenant_id(), applies_to, key, label, desc or None, ftype, is_req, is_uniq, is_edit, default, is_act,

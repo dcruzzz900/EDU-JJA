@@ -14,7 +14,7 @@ from flask import abort, flash, jsonify, redirect, render_template, request, ses
 from werkzeug.security import check_password_hash, generate_password_hash
 
 import profile_core as pc
-from db_compat import utc_date_days_ago_iso
+from db_compat import utc_date_days_ago_iso, insert_execute
 
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"   # no 0/O/1/I to avoid misreading
 CODE_LENGTH = 8
@@ -115,7 +115,7 @@ def register_v61_routes(app, h):
         expires = None
         if days:
             expires = (datetime.datetime.utcnow() + datetime.timedelta(days=days)).isoformat(timespec="seconds")
-        cur = conn.execute("INSERT INTO class_login_codes(school_id,tenant_id,class_id,code,expires_at,created_by,created_by_name) VALUES(?,?,?,?,?,?,?)",
+        cur = insert_execute(conn, "INSERT INTO class_login_codes(school_id,tenant_id,class_id,code,expires_at,created_by,created_by_name) VALUES(?,?,?,?,?,?,?)",
                            (sid(), tid(), cls["id"], code, expires, session.get("user_id"), session.get("name")))
         return cur.lastrowid, code, expires
 
@@ -659,7 +659,7 @@ def register_v61_routes(app, h):
             existing = conn.execute("SELECT * FROM sessions WHERE school_id=? AND name=?", (current_school_id(), nn)).fetchone()
             if existing:
                 return None
-            cur = conn.execute("INSERT INTO sessions(school_id,name,is_active,tenant_id,is_auto_created,created_from_session_id) VALUES(?,?,0,?,1,?)",
+            cur = insert_execute(conn, "INSERT INTO sessions(school_id,name,is_active,tenant_id,is_auto_created,created_from_session_id) VALUES(?,?,0,?,1,?)",
                                (current_school_id(), nn, session.get("tenant_id"), t["session_id"]))
             # Carry the term structure forward (same term names), all inactive and editable. No students, staff, subjects or results are copied:
             # those belong to the school and simply continue into the new session.
@@ -688,7 +688,7 @@ def register_v61_routes(app, h):
                     break
         if not nxt or nxt in names or any(x["name"].lower() == nxt.lower() for x in terms):
             return None
-        cur = conn.execute("INSERT INTO terms(name,session_id,is_active,is_published,is_auto_created,created_from_term_id) VALUES(?,?,0,0,1,?)", (nxt, t["session_id"], t["id"]))
+        cur = insert_execute(conn, "INSERT INTO terms(name,session_id,is_active,is_published,is_auto_created,created_from_term_id) VALUES(?,?,0,0,1,?)", (nxt, t["session_id"], t["id"]))
         pc.audit(conn, actor(), "term_auto_created", "term", cur.lastrowid, {"name": nxt, "session": t["session_name"], "from_term": t["name"]}, ip=ip())
         return f"{nxt} was created automatically. Review its dates and activate it when ready."
 

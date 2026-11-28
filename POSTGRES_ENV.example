@@ -7,3 +7,8 @@ PG_CONNECT_TIMEOUT=10
 
 # SQLite remains the default for local installations until PostgreSQL
 # compatibility work and acceptance tests are complete.
+
+# --- Neon ---
+# Migrations / live-run tool: DIRECT host (no "-pooler"), sslmode=require.
+# Running web app (later): POOLED host (contains "-pooler"), sslmode=require.
+# DATABASE_URL=postgresql://USER:PASSWORD@ep-xxxx.region.aws.neon.tech/neondb?sslmode=require

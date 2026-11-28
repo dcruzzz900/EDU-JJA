@@ -28,6 +28,7 @@ from flask import Blueprint, current_app, g, get_flashed_messages, jsonify, make
 
 import v63_core
 from db import get_db, log_audit
+from db_compat import insert_execute
 
 sync_bp = Blueprint("sync", __name__)
 
@@ -188,7 +189,7 @@ def _record_change(conn, state, code, body, entity, key):
 
 def _park_conflict(conn, *, kind, entity_key, client_payload, server_payload, reason, sensitive=1):
     ch = g.sync_change
-    cur = conn.execute(
+    cur = insert_execute(conn, 
         "INSERT INTO sync_conflicts (school_id, entity, client_uuid, device_id, client_payload, server_payload, change_id, kind, sensitive, reason, entity_key, tenant_id, method, path) "
         "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (session.get("school_id"), kind, ch["id"], ch["device"], json.dumps(client_payload), json.dumps(server_payload), ch["id"], kind, sensitive,

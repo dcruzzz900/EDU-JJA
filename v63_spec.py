@@ -20,6 +20,7 @@ from flask import flash, g, redirect, render_template, request, session, url_for
 import v63_core as core
 import role_charts
 from identity_rules import identity_errors
+from db_compat import insert_execute
 
 STAFF_OUTPUT_PATTERNS = [
     (re.compile(r"^/result/(\d+)/(?:pdf|print|email)$"), "student"),
@@ -519,7 +520,7 @@ def register_v63(app, h):
                                    (user_id, school_id, role, class_id or 0, subject_id or 0)).fetchone()
                 if dup:
                     conn.close(); flash("The staff member already holds that role.", "error"); return redirect(url_for("staff_roles", user_id=user_id))
-                aid = conn.execute(
+                aid = insert_execute(conn, 
                     "INSERT INTO role_assignments(user_id,school_id,tenant_id,school_level,role,class_id,subject_id,status,requested_by,approved_by,approved_at,reason) "
                     "VALUES (?,?,?, 'All', ?,?,?, 'active', ?, ?, CURRENT_TIMESTAMP, 'Additional role added by School Admin')",
                     (user_id, school_id, tenant, role, class_id, subject_id, session["user_id"], session["user_id"])).lastrowid
@@ -639,7 +640,7 @@ def register_v63(app, h):
             conn.close()
             return redirect(url_for("registrar_dashboard"))
         try:
-            cur = conn.execute(
+            cur = insert_execute(conn, 
                 "INSERT INTO students (school_id,tenant_id,admission_no,register_no,first_name,last_name,other_names,gender,class_id,date_of_birth,religion,"
                 "parent_name,parent_address,parent_email,parent_phone,parent_relationship,status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'Active')",
                 (school_id, tenant_of(conn, school_id), admission, register_no, first, last, f.get("other_names", "").strip() or None, _gen, class_id,

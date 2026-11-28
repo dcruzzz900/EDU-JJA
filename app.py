@@ -20,7 +20,7 @@ import hashlib
 from collections import defaultdict, deque
 
 import v63_core
-from db_compat import days_between_iso_dates
+from db_compat import days_between_iso_dates, insert_execute, table_exists as _compat_table_exists, table_columns as _compat_table_columns, database_verdict
 from db import (
     get_db, init_db, grade_for, get_school, INSTANCE_DIR, table_exists, ensure_school_v61_defaults, generate_school_id, get_result_display, RESULT_BOOL_SETTINGS, RESULT_TEMPLATES,
     FONT_SCALE_FACTORS, PAGE_ORIENTATIONS, FONT_SCALE_CHOICES,
@@ -189,8 +189,46 @@ PARENT_PHOTOS_DIR = os.path.join(INSTANCE_DIR, "parent_photos")
 CUSTOM_FILES_DIR = os.path.join(INSTANCE_DIR, "custom_field_files")
 STAFF_DOCUMENT_EXTENSIONS = {"pdf","doc","docx","jpg","jpeg","png"}
 
+# V149: every uploaded file goes through ONE storage object. STORAGE_BACKEND=local (default) keeps the
+# folders above; STORAGE_BACKEND=r2 stores the same files in a private Cloudflare R2 bucket. The database
+# keeps only file names, so switching backend needs no schema change.
+import file_storage as fs
+from file_storage import access as fs_access, http as fs_http, validation as fs_valid
+from file_storage import (NS_CUSTOM_FILES, NS_LOGOS, NS_MATERIALS, NS_PARENT_PHOTOS, NS_SIGNATURES,
+                          NS_STAFF_DOCUMENTS, NS_STAFF_PHOTOS, NS_STUDENT_PHOTOS)
+STORAGE = fs.init({
+    NS_LOGOS: INSTANCE_DIR, NS_STUDENT_PHOTOS: STUDENT_PHOTOS_DIR, NS_STAFF_PHOTOS: STAFF_PHOTOS_DIR,
+    NS_PARENT_PHOTOS: PARENT_PHOTOS_DIR, NS_SIGNATURES: SIGNATURES_DIR, NS_STAFF_DOCUMENTS: STAFF_DOCUMENTS_DIR,
+    NS_MATERIALS: MATERIALS_DIR, NS_CUSTOM_FILES: CUSTOM_FILES_DIR,
+})
+
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 20 * 1024 * 1024  # hard request ceiling; individual upload limits are enforced below
+
+
+def _storage_delete(namespace, filename):
+    """Best-effort removal. A storage hiccup must not break the request; the orphan is only logged."""
+    if not filename:
+        return
+    try:
+        STORAGE.delete(namespace, filename)
+    except fs.StorageError as exc:
+        app.logger.warning("Could not delete stored file %s/%s: %s", namespace, filename, exc)
+
+
+def _storage_put(namespace, filename, data, content_type=None):
+    """Store bytes; returns an error message for the user (or None on success)."""
+    try:
+        STORAGE.put(namespace, filename, data, content_type)
+        return None
+    except fs.StorageError as exc:
+        app.logger.error("File storage write failed for %s/%s: %s", namespace, filename, exc)
+        return "The file could not be saved right now because file storage is unavailable. Please try again."
+
+
+def _stored_path(namespace, filename):
+    """A readable path for PDF/print code (real file locally, short-lived copy for R2) or None."""
+    return fs_access.path_for(STORAGE, namespace, filename) if filename else None
 
 # Trust one reverse-proxy hop for the real client IP (X-Forwarded-For),
 # since PythonAnywhere — and most hosts — put the app behind a proxy.
@@ -516,8 +554,7 @@ def readyz():
     """Readiness probe: verifies that the configured SQLite database is usable."""
     try:
         conn = get_db()
-        row = conn.execute("PRAGMA integrity_check").fetchone()
-        verdict = row[0] if row else "unknown"
+        verdict = database_verdict(conn)
         conn.close()
         if verdict != "ok":
             return jsonify({"status": "not_ready", "database": "integrity_check_failed"}), 503
@@ -808,7 +845,7 @@ def portal_logo(school_id):
         str(school["activation_status"] or "").lower() != "active" or
         bool(school["is_archived"] if "is_archived" in school.keys() else 0)):
         return "", 404
-    response = send_from_directory(INSTANCE_DIR, school["logo_filename"])
+    response = fs_http.serve(STORAGE, NS_LOGOS, school["logo_filename"])
     response.headers["Cache-Control"] = "no-store, max-age=0"
     return response
 
@@ -816,7 +853,7 @@ def portal_logo(school_id):
 # ---------- helpers ----------
 
 def _table_exists_safe(conn, name):
-    return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone())
+    return _compat_table_exists(conn, name)
 
 def parent_login_required(f):
     @wraps(f)
@@ -1106,7 +1143,7 @@ def save_score(conn, student_id, subject_id, term_id, ca1, ca2, ca3, exam, user_
              v63_core.STATE_LABELS[lock_state], reason, source,
              ("entered" if existing is None else ("cleared" if all(v is None for v in (ca1, ca2, ca3, exam)) else
               ("changed_after_return" if v63_core.publication_status(conn, ctx["school_id"], ctx["class_id"], term_id) in ("returned", "reopened") else "edited"))),
-             (conn.execute("SELECT arm FROM classes WHERE id=?", (ctx["class_id"],)).fetchone() or {"arm": None})["arm"] if "arm" in [r[1] for r in conn.execute("PRAGMA table_info(classes)")] else None,
+             (conn.execute("SELECT arm FROM classes WHERE id=?", (ctx["class_id"],)).fetchone() or {"arm": None})["arm"] if "arm" in _compat_table_columns(conn, "classes") else None,
              ", ".join(sorted({a["role"] for a in active_role_assignments(conn, user_id, ctx["school_id"])})) or None,
              v63_core.server_stamp()),
         )
@@ -1228,7 +1265,7 @@ def school_logo():
     conn.close()
     if not school or not school["logo_filename"]:
         return "", 404
-    return send_from_directory(INSTANCE_DIR, school["logo_filename"])
+    return fs_http.serve(STORAGE, NS_LOGOS, school["logo_filename"])
 
 
 @app.context_processor
@@ -1845,7 +1882,7 @@ def register_school():
             tenant="TEN-"+secrets.token_hex(6).upper()
             while conn.execute("SELECT 1 FROM schools WHERE tenant_id=?",(tenant,)).fetchone(): tenant="TEN-"+secrets.token_hex(6).upper()
             code=generate_school_id(conn,school_name)
-            sid=conn.execute("INSERT INTO schools(name,registered_email,registered_phone,activation_status,tenant_id,school_code) VALUES(?,?,?,?,?,?)",(school_name,email,phone or None,"pending",tenant,code)).lastrowid
+            sid=insert_execute(conn, "INSERT INTO schools(name,registered_email,registered_phone,activation_status,tenant_id,school_code) VALUES(?,?,?,?,?,?)",(school_name,email,phone or None,"pending",tenant,code)).lastrowid
             conn.execute("INSERT INTO users(school_id,tenant_id,name,username,password_hash,role,first_login_required) VALUES(?,?,?,?,?,'admin',1)",(sid,tenant,admin_name,username,generate_password_hash(secrets.token_urlsafe(24))))
             conn.execute("INSERT INTO platform_activation_requests(school_id,status) VALUES (?, 'pending')",(sid,))
             conn.execute("INSERT INTO platform_notifications(title,message,school_id) VALUES (?,?,?)",("New school activation request",f"{school_name} registered. School ID: {code}. Tenant ID: {tenant}. Email: {email}. Phone: {phone or 'Not provided'}.",sid))
@@ -1883,7 +1920,7 @@ def register():
             conn.close(); return render_template("register.html")
         try:
             full=" ".join(x for x in (first,last,other) if x)
-            cur=conn.execute("INSERT INTO users(school_id,tenant_id,name,first_name,surname,other_names,username,password_hash,role,first_login_required,account_status,signup_status,activation_status) VALUES(?,?,?,?,?,?,?, ?,'teacher',1,'active','approved','active')",(row["school_id"],row["tenant_id"],full,first,last,other or None,username,generate_password_hash(password)))
+            cur=insert_execute(conn, "INSERT INTO users(school_id,tenant_id,name,first_name,surname,other_names,username,password_hash,role,first_login_required,account_status,signup_status,activation_status) VALUES(?,?,?,?,?,?,?, ?,'teacher',1,'active','approved','active')",(row["school_id"],row["tenant_id"],full,first,last,other or None,username,generate_password_hash(password)))
             uid=cur.lastrowid
             conn.execute("UPDATE users SET staff_id=?, date_of_birth=?, gender=? WHERE id=?",(staff_id_val,_dob,_gen,uid))
             apply_active_role(conn, uid, row["school_id"], "Teacher", None, "System (staff signup)", reason="Initial role on staff signup", action="role_assigned_on_signup")
@@ -1936,7 +1973,7 @@ def register_parent():
             conn.close(); return render_template("register_parent.html")
         try:
             ident=username or email
-            cur=conn.execute("INSERT INTO parent_accounts(school_id,tenant_id,name,username,email,phone,password_hash,is_active,account_status,signup_status) VALUES(?,?,?,?,?,?,?,1,'active','pending')",(school_id,tenant_id,f"{first} {last}",ident,email,phone,generate_password_hash(password)))
+            cur=insert_execute(conn, "INSERT INTO parent_accounts(school_id,tenant_id,name,username,email,phone,password_hash,is_active,account_status,signup_status) VALUES(?,?,?,?,?,?,?,1,'active','pending')",(school_id,tenant_id,f"{first} {last}",ident,email,phone,generate_password_hash(password)))
             conn.execute("UPDATE parent_accounts SET date_of_birth=?, gender=? WHERE id=?",(_dob,_gen,cur.lastrowid))
             conn.execute("INSERT INTO notifications(sender_label,school_id,target_role,title,message) VALUES (?,?,?,?,?)",("System",school_id,"admin","New parent signup",f"{first} {last} submitted a parent signup request."))
             pid=cur.lastrowid
@@ -3506,14 +3543,15 @@ def admin_school():
                     flash("That file could not be read as an image. Upload a PNG, JPG or GIF logo.", "error")
                 else:
                     new_filename = f"school_logo_{school_id}.png"
-                    if old and old["logo_filename"] and old["logo_filename"] != new_filename and os.path.exists(os.path.join(INSTANCE_DIR, old["logo_filename"])):
-                        os.remove(os.path.join(INSTANCE_DIR, old["logo_filename"]))
-                    os.makedirs(INSTANCE_DIR, exist_ok=True)
-                    with open(os.path.join(INSTANCE_DIR, new_filename), "wb") as fh:
-                        fh.write(logo_png)
-                    conn.execute("UPDATE schools SET logo_filename=? WHERE id=?", (new_filename, school_id))
-                    conn.commit()
-                    flash("Logo updated.", "success")
+                    store_error = _storage_put(NS_LOGOS, new_filename, logo_png, "image/png")
+                    if store_error:
+                        flash(store_error, "error")
+                    else:
+                        conn.execute("UPDATE schools SET logo_filename=? WHERE id=?", (new_filename, school_id))
+                        conn.commit()
+                        if old and old["logo_filename"] and old["logo_filename"] != new_filename:
+                            _storage_delete(NS_LOGOS, old["logo_filename"])      # new file is safe first, then the old one goes
+                        flash("Logo updated.", "success")
 
     settings = get_school(conn, school_id)
     conn.close()
@@ -3563,11 +3601,9 @@ def remove_school_logo():
     school_id = current_school_id()
     settings = get_school(conn, school_id)
     if settings and settings["logo_filename"]:
-        old_path = os.path.join(INSTANCE_DIR, settings["logo_filename"])
-        if os.path.exists(old_path):
-            os.remove(old_path)
         conn.execute("UPDATE schools SET logo_filename=NULL WHERE id=?", (school_id,))
         conn.commit()
+        _storage_delete(NS_LOGOS, settings["logo_filename"])
         flash("Logo removed.", "success")
     conn.close()
     return redirect(url_for("admin_school"))
@@ -3741,7 +3777,7 @@ def staff_profile(user_id):
     recent_attendance = conn.execute(
         "SELECT * FROM staff_attendance WHERE user_id=? AND school_id=? ORDER BY date DESC, id DESC LIMIT 20", (user_id, school_id)
     ).fetchall()
-    documents = conn.execute("SELECT * FROM staff_documents WHERE user_id=? AND school_id=? AND tenant_id=? ORDER BY uploaded_at DESC", (user_id, school_id, current_tenant_id())).fetchall() if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='staff_documents'").fetchone() else []
+    documents = conn.execute("SELECT * FROM staff_documents WHERE user_id=? AND school_id=? AND tenant_id=? ORDER BY uploaded_at DESC", (user_id, school_id, current_tenant_id())).fetchall() if _compat_table_exists(conn, "staff_documents") else []
     conn.close()
     return render_template(
         "staff_profile.html", staff=staff, is_self=is_self, can_manage=can_manage,
@@ -3758,7 +3794,7 @@ def staff_photo(user_id):
     conn.close()
     if not staff or staff["school_id"] != current_school_id() or not staff["photo_filename"]:
         return "", 404
-    return send_from_directory(STAFF_PHOTOS_DIR, staff["photo_filename"])
+    return fs_http.serve(STORAGE, NS_STAFF_PHOTOS, staff["photo_filename"])
 
 
 @app.route("/staff/<int:user_id>/signature")
@@ -3774,7 +3810,7 @@ def staff_signature(user_id):
     conn.close()
     if not staff or staff["school_id"] != session["school_id"] or not staff["signature_filename"]:
         return "", 404
-    return send_from_directory(SIGNATURES_DIR, staff["signature_filename"])
+    return fs_http.serve(STORAGE, NS_SIGNATURES, staff["signature_filename"])
 
 
 @app.route("/account/photo/upload", methods=["POST"])
@@ -3796,14 +3832,20 @@ def upload_my_photo():
         flash("Photo must be a PNG, JPG, or GIF image.", "error")
         return redirect(url_for("staff_profile", user_id=user_id))
     old = conn.execute("SELECT photo_filename FROM users WHERE id=?", (user_id,)).fetchone()
-    if old and old["photo_filename"]:
-        old_path = os.path.join(STAFF_PHOTOS_DIR, old["photo_filename"])
-        if os.path.exists(old_path):
-            os.remove(old_path)
-    new_filename = save_passport(file, STAFF_PHOTOS_DIR, f"staff_{user_id}")      # V107: one 4:5 passport frame for everyone
+    new_filename = f"staff_{user_id}.jpg"
+    try:
+        file.stream.seek(0)
+        photo_bytes = fit_passport(file.read())      # V107: one 4:5 passport frame for everyone
+    except Exception:
+        conn.close(); flash("That file could not be read as an image.", "error"); return redirect(url_for("staff_profile", user_id=user_id))
+    store_error = _storage_put(NS_STAFF_PHOTOS, new_filename, photo_bytes, "image/jpeg")
+    if store_error:
+        conn.close(); flash(store_error, "error"); return redirect(url_for("staff_profile", user_id=user_id))
     conn.execute("UPDATE users SET photo_filename=? WHERE id=?", (new_filename, user_id))
     conn.commit()
     conn.close()
+    if old and old["photo_filename"] and old["photo_filename"] != new_filename:
+        _storage_delete(NS_STAFF_PHOTOS, old["photo_filename"])
     flash("Photo updated.", "success")
     return redirect(url_for("staff_profile", user_id=user_id))
 
@@ -3827,19 +3869,19 @@ def upload_my_signature():
         flash("Signature must be a PNG, JPG, or GIF image (ideally a transparent PNG).", "error")
         return redirect(url_for("staff_profile", user_id=user_id))
     old = conn.execute("SELECT signature_filename FROM users WHERE id=?", (user_id,)).fetchone()
-    if old and old["signature_filename"]:
-        old_path = os.path.join(SIGNATURES_DIR, old["signature_filename"])
-        if os.path.exists(old_path):
-            os.remove(old_path)
     new_filename = f"sig_{user_id}.{ext}"
-    os.makedirs(SIGNATURES_DIR, exist_ok=True)
-    file.save(os.path.join(SIGNATURES_DIR, new_filename))
+    file.stream.seek(0)
+    store_error = _storage_put(NS_SIGNATURES, new_filename, file.read(), fs_valid.content_type_for_extension(ext))
+    if store_error:
+        conn.close(); flash(store_error, "error"); return redirect(url_for("staff_profile", user_id=user_id))
     # Uploading a fresh signature doesn't silently turn it on — the person
     # may want to review it first, so `use_digital_signature` is left as-is
     # and toggled explicitly below.
     conn.execute("UPDATE users SET signature_filename=? WHERE id=?", (new_filename, user_id))
     conn.commit()
     conn.close()
+    if old and old["signature_filename"] and old["signature_filename"] != new_filename:
+        _storage_delete(NS_SIGNATURES, old["signature_filename"])
     flash("Signature uploaded. Turn it on below to have it stamped on results automatically.", "success")
     return redirect(url_for("staff_profile", user_id=user_id))
 
@@ -3869,11 +3911,9 @@ def remove_my_signature():
     user_id = session["user_id"]
     row = conn.execute("SELECT signature_filename FROM users WHERE id=?", (user_id,)).fetchone()
     if row and row["signature_filename"]:
-        old_path = os.path.join(SIGNATURES_DIR, row["signature_filename"])
-        if os.path.exists(old_path):
-            os.remove(old_path)
         conn.execute("UPDATE users SET signature_filename=NULL, use_digital_signature=0 WHERE id=?", (user_id,))
         conn.commit()
+        _storage_delete(NS_SIGNATURES, row["signature_filename"])
         flash("Signature removed.", "success")
     conn.close()
     return redirect(url_for("staff_profile", user_id=user_id))
@@ -3892,11 +3932,19 @@ def upload_staff_document():
     ext=file.filename.rsplit(".",1)[-1].lower() if "." in file.filename else ""
     if ext not in STAFF_DOCUMENT_EXTENSIONS:
         conn.close(); flash("Staff document must be PDF, Word or an image file (JPG, PNG).","error"); return redirect(url_for("staff_profile",user_id=uid))
-    os.makedirs(os.path.join(STAFF_DOCUMENTS_DIR,str(current_school_id()),str(uid)),exist_ok=True)
-    stored=f"{secrets.token_hex(12)}.{ext}"; path=os.path.join(STAFF_DOCUMENTS_DIR,str(current_school_id()),str(uid),stored)
-    file.save(path)
-    conn.execute("INSERT INTO staff_documents(school_id,tenant_id,user_id,original_filename,stored_filename,mime_type,size_bytes) VALUES(?,?,?,?,?,?,?)",(current_school_id(),current_tenant_id(),uid,secure_filename(file.filename),stored,file.mimetype,size))
-    conn.commit(); conn.close(); flash("Staff document uploaded successfully.","success"); return redirect(url_for("staff_profile",user_id=uid))
+    file.stream.seek(0); data=file.read()
+    if not fs_valid.signature_matches(ext,data):
+        conn.close(); flash("The file's content does not match its type. Upload a genuine PDF, Word or image file.","error"); return redirect(url_for("staff_profile",user_id=uid))
+    stored=f"{secrets.token_hex(12)}.{ext}"; key=f"{current_school_id()}/{uid}/{stored}"; ctype=fs_valid.content_type_for_extension(ext)
+    store_error=_storage_put(NS_STAFF_DOCUMENTS,key,data,ctype)
+    if store_error:
+        conn.close(); flash(store_error,"error"); return redirect(url_for("staff_profile",user_id=uid))
+    try:
+        conn.execute("INSERT INTO staff_documents(school_id,tenant_id,user_id,original_filename,stored_filename,mime_type,size_bytes) VALUES(?,?,?,?,?,?,?)",(current_school_id(),current_tenant_id(),uid,secure_filename(file.filename),stored,ctype,len(data)))
+        conn.commit()
+    except Exception:
+        conn.rollback(); conn.close(); _storage_delete(NS_STAFF_DOCUMENTS,key); raise
+    conn.close(); flash("Staff document uploaded successfully.","success"); return redirect(url_for("staff_profile",user_id=uid))
 
 @app.route("/staff-document/<int:document_id>")
 @login_required()
@@ -3907,10 +3955,9 @@ def staff_document(document_id):
     allowed=doc["user_id"]==session.get("user_id") or session.get("role") in ("admin","sub_admin")
     if not allowed:
         conn.close(); return "",403
-    path=os.path.join(STAFF_DOCUMENTS_DIR,str(doc["school_id"]),str(doc["user_id"]),doc["stored_filename"])
+    key=f"{doc['school_id']}/{doc['user_id']}/{doc['stored_filename']}"
     conn.close()
-    if not os.path.isfile(path): return "",404
-    return send_file(path,download_name=doc["original_filename"],as_attachment=False,mimetype=doc["mime_type"] or None)
+    return fs_http.serve(STORAGE,NS_STAFF_DOCUMENTS,key,download_name=doc["original_filename"],as_attachment=request.args.get("download")=="1")
 
 @app.route("/staff-document/<int:document_id>/delete",methods=["POST"])
 @login_required()
@@ -3920,9 +3967,8 @@ def delete_staff_document(document_id):
         conn.close(); flash("Document not found.","error"); return redirect(url_for("staff_profile",user_id=session.get("user_id")))
     if doc["user_id"]!=session.get("user_id") and session.get("role") not in ("admin","sub_admin"):
         conn.close(); flash("You are not authorized to remove that document.","error"); return redirect(url_for("staff_profile",user_id=session.get("user_id")))
-    path=os.path.join(STAFF_DOCUMENTS_DIR,str(doc["school_id"]),str(doc["user_id"]),doc["stored_filename"])
-    if os.path.isfile(path): os.remove(path)
-    conn.execute("DELETE FROM staff_documents WHERE id=?",(document_id,)); conn.commit(); conn.close(); flash("Staff document removed.","success"); return redirect(url_for("staff_profile",user_id=session.get("user_id")))
+    key=f"{doc['school_id']}/{doc['user_id']}/{doc['stored_filename']}"
+    conn.execute("DELETE FROM staff_documents WHERE id=?",(document_id,)); conn.commit(); conn.close(); _storage_delete(NS_STAFF_DOCUMENTS,key); flash("Staff document removed.","success"); return redirect(url_for("staff_profile",user_id=session.get("user_id")))
 
 # ---------- notifications (staff) ----------
 
@@ -4014,9 +4060,7 @@ def delete_account():
     school = get_school(conn, school_id)
     school_name = school["name"] if school else "Unknown"
     if school and school["logo_filename"]:
-        old_path = os.path.join(INSTANCE_DIR, school["logo_filename"])
-        if os.path.exists(old_path):
-            os.remove(old_path)
+        _storage_delete(NS_LOGOS, school["logo_filename"])
     conn.execute("DELETE FROM schools WHERE id=?", (school_id,))
     log_audit(conn, "admin", user["name"], "self_delete_account",
               details=f"School admin permanently deleted their own school '{school_name}'", school_id=None)
@@ -4560,7 +4604,7 @@ def admin_students():
                 if status not in ("Active","Graduated","Transferred","Withdrawn","Suspended"):
                     status = "Active"
                 tenant = school["tenant_id"]
-                cur = conn.execute(
+                cur = insert_execute(conn, 
                     "INSERT INTO students (school_id,tenant_id,admission_no,first_name,last_name,other_names,gender,class_id,date_of_birth,religion,parent_name,parent_address,parent_email,parent_phone,parent_relationship,status,phone) "
                     "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (school_id,tenant,admission,first,last,request.form.get("other_names","").strip() or None,
@@ -4581,9 +4625,11 @@ def admin_students():
                     ext = photo.filename.rsplit(".", 1)[-1].lower() if "." in photo.filename else ""
                     if ext not in ALLOWED_LOGO_EXTENSIONS:
                         raise ValueError("Passport photo must be a PNG, JPG, or GIF image.")
-                    os.makedirs(STUDENT_PHOTOS_DIR, exist_ok=True)
                     filename = f"student_{student_id}.{ext}"
-                    photo.save(os.path.join(STUDENT_PHOTOS_DIR, filename))
+                    photo.stream.seek(0)
+                    store_error = _storage_put(NS_STUDENT_PHOTOS, filename, photo.read(), fs_valid.content_type_for_extension(ext))
+                    if store_error:
+                        raise ValueError(store_error)
                     conn.execute("UPDATE students SET photo_filename=? WHERE id=? AND school_id=?", (filename, student_id, school_id))
                 conn.commit()
                 log_audit(conn, session["role"], session.get("name"), "student_registered",
@@ -4731,7 +4777,7 @@ def admin_parent_create():
     existing = conn.execute("SELECT id FROM parent_accounts WHERE school_id=? AND username=?", (school_id, username)).fetchone()
     if existing:
         conn.close(); flash("That parent username already exists in this school.", "error"); return redirect(url_for("admin_parents"))
-    cur = conn.execute("INSERT INTO parent_accounts (school_id,tenant_id,name,username,email,phone,password_hash,account_status,signup_status) VALUES (?,?,?,?,?,?,?,'active','approved')", (school_id,current_tenant_id(),name,username,email,phone,generate_password_hash(password)))
+    cur = insert_execute(conn, "INSERT INTO parent_accounts (school_id,tenant_id,name,username,email,phone,password_hash,account_status,signup_status) VALUES (?,?,?,?,?,?,?,'active','approved')", (school_id,current_tenant_id(),name,username,email,phone,generate_password_hash(password)))
     parent_id = cur.lastrowid
     # Link all active children that share this guardian's phone/email/name, without crossing tenants.
     if phone or email:
@@ -4934,10 +4980,7 @@ def parent_result_pdf(student_id,term_id):
     cls_for_term = student_class_for_term(conn, student_id, term_id) if child and term else None
     if not child or not term or not result_class_published(conn, current_school_id(), cls_for_term, term_id):
         conn.close(); flash("That published result is not available.","error"); return redirect(url_for("parent_children_page"))
-    data=build_result_data(conn,student_id,term_id); school=get_school(conn,current_school_id()); logo_path=None
-    if school and school["logo_filename"]:
-        candidate=os.path.join(INSTANCE_DIR,school["logo_filename"])
-        if os.path.exists(candidate): logo_path=candidate
+    data=build_result_data(conn,student_id,term_id); school=get_school(conn,current_school_id()); logo_path=_stored_path(NS_LOGOS,school["logo_filename"]) if school else None
     conn.close(); buf=build_result_pdf(data,term,school_name=school["name"],logo_path=logo_path,student_full_name=student_full_name,font_choice=school["pdf_font"],accent_color=school["result_accent_color"] or "#0b2a6f",name_align=school["name_align"])
     return pdf_response(buf,f"result_{child['admission_no']}_{term['name']}.pdf".replace(" ","_").replace("/","-"))
 
@@ -5060,7 +5103,7 @@ def student_photo(student_id):
     conn.close()
     if not filename:
         return "", 404
-    return send_from_directory(STUDENT_PHOTOS_DIR, filename)
+    return fs_http.serve(STORAGE, NS_STUDENT_PHOTOS, filename)
 
 
 @app.route("/students/<int:student_id>/photo/upload", methods=["POST"])
@@ -5085,14 +5128,21 @@ def upload_student_photo(student_id):
         conn.close()
         flash("Passport photo must be a PNG, JPG, or GIF image.", "error")
         return redirect(url_for("student_profile", student_id=student_id))
-    if student["photo_filename"]:
-        old_path = os.path.join(STUDENT_PHOTOS_DIR, student["photo_filename"])
-        if os.path.exists(old_path):
-            os.remove(old_path)
-    new_filename = save_passport(file, STUDENT_PHOTOS_DIR, f"student_{student_id}")      # V107: one 4:5 passport frame for everyone
+    new_filename = f"student_{student_id}.jpg"
+    try:
+        file.stream.seek(0)
+        photo_bytes = fit_passport(file.read())      # V107: one 4:5 passport frame for everyone
+    except Exception:
+        conn.close(); flash("That file could not be read as an image.", "error"); return redirect(url_for("student_profile", student_id=student_id))
+    store_error = _storage_put(NS_STUDENT_PHOTOS, new_filename, photo_bytes, "image/jpeg")
+    if store_error:
+        conn.close(); flash(store_error, "error"); return redirect(url_for("student_profile", student_id=student_id))
+    old_filename = student["photo_filename"]
     conn.execute("UPDATE students SET photo_filename=? WHERE id=?", (new_filename, student_id))
     conn.commit()
     conn.close()
+    if old_filename and old_filename != new_filename:
+        _storage_delete(NS_STUDENT_PHOTOS, old_filename)
     flash("Passport photo updated.", "success")
     return redirect(url_for("student_profile", student_id=student_id))
 
@@ -5107,11 +5157,9 @@ def remove_student_photo(student_id):
         flash("You don't have access to manage this student's profile.", "error")
         return redirect(url_for("dashboard"))
     if student["photo_filename"]:
-        old_path = os.path.join(STUDENT_PHOTOS_DIR, student["photo_filename"])
-        if os.path.exists(old_path):
-            os.remove(old_path)
         conn.execute("UPDATE students SET photo_filename=NULL WHERE id=?", (student_id,))
         conn.commit()
+        _storage_delete(NS_STUDENT_PHOTOS, student["photo_filename"])
         flash("Passport photo removed.", "success")
     conn.close()
     return redirect(url_for("student_profile", student_id=student_id))
@@ -5276,7 +5324,7 @@ def students_bulk_upload():
         return redirect(url_for("admin_students"))
     try:
         for (adm, fn, ln, other, gender, class_id, dob, religion, pn, pa, pe, pp, pr) in ready:
-            cur = conn.execute(
+            cur = insert_execute(conn, 
                 "INSERT INTO students (school_id, tenant_id, admission_no, first_name, last_name, other_names, gender, "
                 "class_id, date_of_birth, religion, parent_name, parent_address, parent_email, parent_phone, parent_relationship) "
                 "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -5334,9 +5382,9 @@ def admin_teachers():
         else:
             try:
                 tenant=conn.execute("SELECT tenant_id FROM schools WHERE id=?",(school_id,)).fetchone()["tenant_id"]
-                cur=conn.execute("INSERT INTO users (school_id,tenant_id,name,username,email,phone,password_hash,role,position,rbac_role) VALUES (?,?,?,?,?,?,?,?,?,?)",(school_id,tenant,name,username,email,phone,generate_password_hash(password),"teacher",position,rbac_role))
+                cur=insert_execute(conn, "INSERT INTO users (school_id,tenant_id,name,username,email,phone,password_hash,role,position,rbac_role) VALUES (?,?,?,?,?,?,?,?,?,?)",(school_id,tenant,name,username,email,phone,generate_password_hash(password),"teacher",position,rbac_role))
                 conn.execute("UPDATE users SET staff_id=?, date_of_birth=?, gender=? WHERE id=?", (staff_id_val, _dob, _gen, cur.lastrowid))
-                ra=conn.execute("INSERT INTO role_assignments(user_id,school_id,tenant_id,school_level,role,status,requested_by,approved_by,approved_at) VALUES (?,?,?,'All',?,'active',?,?,CURRENT_TIMESTAMP)",(cur.lastrowid,school_id,tenant,rbac_role,session.get("user_id"),session.get("user_id"))).lastrowid
+                ra=insert_execute(conn, "INSERT INTO role_assignments(user_id,school_id,tenant_id,school_level,role,status,requested_by,approved_by,approved_at) VALUES (?,?,?,'All',?,'active',?,?,CURRENT_TIMESTAMP)",(cur.lastrowid,school_id,tenant,rbac_role,session.get("user_id"),session.get("user_id"))).lastrowid
                 for perm in ROLE_CATALOG.get(rbac_role,[]): conn.execute("INSERT INTO role_assignment_permissions(assignment_id,permission,granted) VALUES (?,?,1)",(ra,perm))
                 conn.commit()
                 flash(f"Teacher '{name}' added.", "success")
@@ -5473,7 +5521,7 @@ def apply_active_role(conn, user_id, school_id, new_role, actor_id, actor_name, 
     else:
         if primary:
             conn.execute("UPDATE role_assignments SET status='revoked', updated_at=CURRENT_TIMESTAMP WHERE id=?", (primary["id"],))
-        aid = conn.execute(
+        aid = insert_execute(conn, 
             "INSERT INTO role_assignments(user_id,school_id,tenant_id,school_level,role,status,requested_by,approved_by,approved_at,reason) "
             "VALUES (?,?,?, 'All', ?, 'active', ?, ?, CURRENT_TIMESTAMP, ?)", (user_id, school_id, tenant, new_role, actor_id, actor_id, reason)).lastrowid
     for perm in ROLE_CATALOG[new_role]:
@@ -5968,7 +6016,7 @@ def admin_promote():
             if existing:
                 to_class_id = existing["id"]
             else:
-                cur = conn.execute("INSERT INTO classes (school_id, name) VALUES (?,?)", (school_id, to_class_name))
+                cur = insert_execute(conn, "INSERT INTO classes (school_id, name) VALUES (?,?)", (school_id, to_class_name))
                 to_class_id = cur.lastrowid
                 conn.commit()
         elif to_class_id and not class_in_school(conn, to_class_id):
@@ -6612,7 +6660,7 @@ def my_class_roster(class_id):
                 flash(_e, "error")
             return redirect(url_for("my_class_roster", class_id=class_id))
         try:
-            cur = conn.execute(
+            cur = insert_execute(conn, 
                 "INSERT INTO students (admission_no, first_name, last_name, other_names, "
                 "gender, class_id, date_of_birth, religion, parent_name, parent_address, parent_email, parent_phone, parent_relationship) "
                 "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -6896,7 +6944,7 @@ def my_class_csv_upload(class_id):
                 conn.execute(f"UPDATE students SET {', '.join(sets)} WHERE id=? AND class_id=?", (*vals, sid_existing, class_id))
                 updated += 1
             else:
-                cur = conn.execute(
+                cur = insert_execute(conn, 
                     "INSERT INTO students (admission_no, first_name, last_name, other_names, gender, class_id, date_of_birth, religion, parent_name, "
                     "parent_address, parent_email, parent_phone, parent_relationship) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (adm, fn, ln, extra["other_names"], extra["gender"], class_id, extra["date_of_birth"], extra["religion"], extra["parent_name"],
@@ -7710,11 +7758,7 @@ def broadsheet_pdf(class_id):
     subjects, rows = build_broadsheet_data(conn, class_id, term["id"])
     class_row = conn.execute("SELECT * FROM classes WHERE id=?", (class_id,)).fetchone()
     school = get_school(conn, current_school_id())
-    logo_path = None
-    if school and school["logo_filename"]:
-        p = os.path.join(INSTANCE_DIR, school["logo_filename"])
-        if os.path.exists(p):
-            logo_path = p
+    logo_path = _stored_path(NS_LOGOS, school["logo_filename"]) if school else None
     conn.close()
     buf = build_broadsheet_pdf(
         class_row, term, subjects, rows,
@@ -7800,11 +7844,7 @@ def email_class_results(class_id):
             skipped += 1
             continue
         data = build_result_data(conn, st["id"], term["id"])
-        logo_path = None
-        if school and school["logo_filename"]:
-            p = os.path.join(INSTANCE_DIR, school["logo_filename"])
-            if os.path.exists(p):
-                logo_path = p
+        logo_path = _stored_path(NS_LOGOS, school["logo_filename"]) if school else None
         pdf_buf = build_result_pdf(data, term, school_name=school["name"] if school else None,
                                     logo_path=logo_path, student_full_name=student_full_name,
                                     font_choice=school["pdf_font"] if school else "Helvetica")
@@ -7852,19 +7892,9 @@ def compute_subject_positions(conn, student_ids, subject_ids, term_id):
     return out
 
 
-def _file_data_uri(path):
-    """Inline an image so the printable sheet is self-contained (print preview == PDF == screen)."""
-    import base64, mimetypes
-    try:
-        if not path or not os.path.exists(path) or os.path.getsize(path) > 600 * 1024:
-            return None
-        mime = mimetypes.guess_type(path)[0] or "image/png"
-        if not mime.startswith("image/"):
-            return None
-        with open(path, "rb") as fh:
-            return f"data:{mime};base64," + base64.b64encode(fh.read()).decode()
-    except OSError:
-        return None
+def _file_data_uri(namespace, filename):
+    """Inline a stored image so the printable sheet is self-contained (print preview == PDF == screen)."""
+    return fs_access.data_uri(STORAGE, namespace, filename, max_bytes=600 * 1024)
 
 
 def ordinal_text(n):
@@ -7890,10 +7920,8 @@ def result_sheet_settings(conn, school_id, cfg_override=None):
         cfg = {**dict(cfg), **cfg_override}
     logo, logo_path = None, None
     if cfg["show_logo"] and sc is not None and g("logo_filename"):
-        logo_path = os.path.join(INSTANCE_DIR, sc["logo_filename"])
-        logo = _file_data_uri(logo_path)
-        if not logo:
-            logo_path = None
+        logo = _file_data_uri(NS_LOGOS, sc["logo_filename"])
+        logo_path = _stored_path(NS_LOGOS, sc["logo_filename"]) if logo else None
     contact = " · ".join(x for x in (g("school_address") if cfg["show_address"] else None,
                                      g("registered_phone") if cfg["show_phone"] else None,
                                      g("registered_email") if cfg["show_email"] else None) if x)
@@ -8140,10 +8168,10 @@ def build_result_data(conn, student_id, term_id):
     teacher_name = teacher_signature_user["name"] if teacher_signature_user and rs["show_teacher_name"] else None
     principal_name = principal_signature_user["name"] if principal_signature_user and rs["show_principal_name"] else None
 
-    rs["passport_path"] = os.path.join(STUDENT_PHOTOS_DIR, student["photo_filename"]) if student["photo_filename"] and rs["show_passport"] and os.path.exists(os.path.join(STUDENT_PHOTOS_DIR, student["photo_filename"])) else None
-    rs["passport"] = _file_data_uri(os.path.join(STUDENT_PHOTOS_DIR, student["photo_filename"])) if student["photo_filename"] and rs["show_passport"] else None
-    rs["teacher_sig"] = _file_data_uri(os.path.join(SIGNATURES_DIR, teacher_signature_user["signature_filename"])) if teacher_signature_user else None
-    rs["principal_sig"] = _file_data_uri(os.path.join(SIGNATURES_DIR, principal_signature_user["signature_filename"])) if principal_signature_user else None
+    rs["passport_path"] = _stored_path(NS_STUDENT_PHOTOS, student["photo_filename"]) if student["photo_filename"] and rs["show_passport"] else None
+    rs["passport"] = _file_data_uri(NS_STUDENT_PHOTOS, student["photo_filename"]) if student["photo_filename"] and rs["show_passport"] else None
+    rs["teacher_sig"] = _file_data_uri(NS_SIGNATURES, teacher_signature_user["signature_filename"]) if teacher_signature_user else None
+    rs["principal_sig"] = _file_data_uri(NS_SIGNATURES, principal_signature_user["signature_filename"]) if principal_signature_user else None
     rs["grading_scale"] = conn.execute("SELECT grade,min_score,max_score,remark FROM grade_scale WHERE school_id=? ORDER BY min_score DESC", (school_id,)).fetchall()
     promotion = info.get("promotion_status")
     term_row_for_dates = conn.execute("SELECT * FROM terms WHERE id=?", (term_id,)).fetchone()
@@ -8205,8 +8233,8 @@ def build_result_data(conn, student_id, term_id):
             "SELECT ca3_max FROM grading_config WHERE school_id=? LIMIT 1", (school_id,)).fetchone()),
         "teacher_signature_user": teacher_signature_user,
         "principal_signature_user": principal_signature_user,
-        "teacher_signature_path": os.path.join(SIGNATURES_DIR, teacher_signature_user["signature_filename"]) if teacher_signature_user else None,
-        "principal_signature_path": os.path.join(SIGNATURES_DIR, principal_signature_user["signature_filename"]) if principal_signature_user else None,
+        "teacher_signature_path": _stored_path(NS_SIGNATURES, teacher_signature_user["signature_filename"]) if teacher_signature_user else None,
+        "principal_signature_path": _stored_path(NS_SIGNATURES, principal_signature_user["signature_filename"]) if principal_signature_user else None,
         "teacher_name": teacher_name, "principal_name": principal_name,
         "show_form_teacher_name": rs["show_teacher_name"], "show_form_teacher_signature": rs["show_teacher_signature"],
         "show_principal_name": rs["show_principal_name"], "show_principal_signature": rs["show_principal_signature"],
@@ -8275,19 +8303,15 @@ def result_pdf(student_id):
         return denied
     data = build_result_data(conn, student_id, term["id"])
     school = get_school(conn, current_school_id())
-    logo_path = None
-    if school and school["logo_filename"]:
-        p = os.path.join(INSTANCE_DIR, school["logo_filename"])
-        if os.path.exists(p):
-            logo_path = p
+    logo_path = _stored_path(NS_LOGOS, school["logo_filename"]) if school else None
     teacher_signature = None
     if data.get("teacher_signature_user"):
         u = data["teacher_signature_user"]
-        teacher_signature = {"path": os.path.join(SIGNATURES_DIR, u["signature_filename"]), "name": u["name"]}
+        teacher_signature = {"path": _stored_path(NS_SIGNATURES, u["signature_filename"]), "name": u["name"]}
     principal_signature = None
     if data.get("principal_signature_user"):
         u = data["principal_signature_user"]
-        principal_signature = {"path": os.path.join(SIGNATURES_DIR, u["signature_filename"]), "name": u["name"]}
+        principal_signature = {"path": _stored_path(NS_SIGNATURES, u["signature_filename"]), "name": u["name"]}
     conn.close()
     buf = build_result_pdf(
         data, term, school_name=school["name"] if school else None,
@@ -8557,11 +8581,7 @@ def email_result(student_id):
 
     data = build_result_data(conn, student_id, term["id"])
     school = get_school(conn, current_school_id())
-    logo_path = None
-    if school and school["logo_filename"]:
-        p = os.path.join(INSTANCE_DIR, school["logo_filename"])
-        if os.path.exists(p):
-            logo_path = p
+    logo_path = _stored_path(NS_LOGOS, school["logo_filename"]) if school else None
     pdf_buf = build_result_pdf(data, term, school_name=school["name"] if school else None,
                                 logo_path=logo_path, student_full_name=student_full_name,
                                 font_choice=school["pdf_font"] if school else "Helvetica")
@@ -8858,11 +8878,7 @@ def class_results_pdf(class_id):
         return redirect(url_for("class_results_list", class_id=class_id, term_id=term["id"]))
 
     school = get_school(conn, current_school_id())
-    logo_path = None
-    if school and school["logo_filename"]:
-        p = os.path.join(INSTANCE_DIR, school["logo_filename"])
-        if os.path.exists(p):
-            logo_path = p
+    logo_path = _stored_path(NS_LOGOS, school["logo_filename"]) if school else None
 
     data_list = [build_result_data(conn, s["id"], term["id"]) for s in students]
     conn.close()
@@ -8960,11 +8976,18 @@ def materials():
                 size_error = _reject_oversize(file, "learning_material")
                 if size_error:
                     conn.close(); flash(size_error, "error"); return redirect(url_for("materials", session_id=session_id, class_id=class_id, subject_id=subject_id))
-                school_dir = os.path.join(MATERIALS_DIR, str(school_id))
-                os.makedirs(school_dir, exist_ok=True)
+                file.stream.seek(0)
+                material_bytes = file.read()
+                if not fs_valid.signature_matches(ext, material_bytes):
+                    conn.close()
+                    flash("The file's content does not match its type. Upload a genuine PDF, Word, PowerPoint or image file.", "error")
+                    return redirect(url_for("materials", session_id=session_id, class_id=class_id, subject_id=subject_id))
                 original_filename = secure_filename(file.filename)
                 filename = f"{secrets.token_hex(8)}.{ext}"
-                file.save(os.path.join(school_dir, filename))
+                store_error = _storage_put(NS_MATERIALS, f"{school_id}/{filename}", material_bytes, fs_valid.content_type_for_extension(ext))
+                if store_error:
+                    conn.close(); flash(store_error, "error")
+                    return redirect(url_for("materials", session_id=session_id, class_id=class_id, subject_id=subject_id))
 
             conn.execute(
                 "INSERT INTO materials (school_id, session_id, class_id, subject_id, title, kind, "
@@ -9037,12 +9060,10 @@ def delete_material(material_id):
         conn.close()
         flash("You do not have permission to delete that material.", "error")
         return redirect(url_for("materials"))
-    if m["filename"]:
-        p = os.path.join(MATERIALS_DIR, str(current_school_id()), m["filename"])
-        if os.path.exists(p):
-            os.remove(p)
     conn.execute("DELETE FROM materials WHERE id=?", (material_id,))
     conn.commit()
+    if m["filename"]:
+        _storage_delete(NS_MATERIALS, f"{current_school_id()}/{m['filename']}")
     log_audit(conn, session["role"], session.get("name"), "material_delete", m["title"], school_id=current_school_id())
     conn.commit()
     conn.close()
@@ -9078,10 +9099,8 @@ def download_material(material_id):
         return redirect(url_for("materials"))
     if m["external_url"]:
         return redirect(m["external_url"])
-    return send_from_directory(
-        os.path.join(MATERIALS_DIR, str(current_school_id())), m["filename"],
-        as_attachment=True, download_name=m["original_filename"] or m["filename"],
-    )
+    return fs_http.serve(STORAGE, NS_MATERIALS, f"{current_school_id()}/{m['filename']}",
+                         as_attachment=True, download_name=m["original_filename"] or m["filename"])
 
 
 # ---------- staff attendance ----------
@@ -9310,11 +9329,7 @@ def _send_report(fmt, title, headers, rows, filename_base, subtitle=""):
     if fmt == "pdf":
         conn = get_db()
         school = get_school(conn, current_school_id())
-        logo_path = None
-        if school and school["logo_filename"]:
-            p = os.path.join(INSTANCE_DIR, school["logo_filename"])
-            if os.path.exists(p):
-                logo_path = p
+        logo_path = _stored_path(NS_LOGOS, school["logo_filename"]) if school else None
         conn.close()
         buf = build_generic_table_pdf(
             title.upper(), subtitle, headers, rows,
@@ -9869,10 +9884,8 @@ def student_download_material(material_id):
         return redirect(url_for("student_materials"))
     if m["external_url"]:
         return redirect(m["external_url"])
-    return send_from_directory(
-        os.path.join(MATERIALS_DIR, str(session["school_id"])), m["filename"],
-        as_attachment=True, download_name=m["original_filename"] or m["filename"],
-    )
+    return fs_http.serve(STORAGE, NS_MATERIALS, f"{session['school_id']}/{m['filename']}",
+                         as_attachment=True, download_name=m["original_filename"] or m["filename"])
 
 
 @app.route("/student/result/<int:term_id>")
@@ -9937,11 +9950,7 @@ def student_result_pdf(term_id):
         return redirect(url_for("student_dashboard"))
     data = build_result_data(conn, student_id, term_id)
     school = get_school(conn, session["school_id"])
-    logo_path = None
-    if school and school["logo_filename"]:
-        p = os.path.join(INSTANCE_DIR, school["logo_filename"])
-        if os.path.exists(p):
-            logo_path = p
+    logo_path = _stored_path(NS_LOGOS, school["logo_filename"]) if school else None
     conn.close()
     buf = build_result_pdf(data, term, school_name=school["name"] if school else None,
                             logo_path=logo_path, student_full_name=student_full_name,
@@ -10552,7 +10561,7 @@ def _acquire_billing_job_lock(conn, job_name="billing_notifications", stale_minu
                 conn.rollback()
                 return None
             conn.execute("UPDATE billing_job_runs SET status='stale', finished_at=? WHERE id=?", (_iso_utc(now), active["id"]))
-        cur = conn.execute("INSERT INTO billing_job_runs(job_name,started_at,status) VALUES (?,?, 'running')", (job_name, _iso_utc(now)))
+        cur = insert_execute(conn, "INSERT INTO billing_job_runs(job_name,started_at,status) VALUES (?,?, 'running')", (job_name, _iso_utc(now)))
         run_id = cur.lastrowid
         conn.commit()
         return run_id
@@ -11178,7 +11187,7 @@ def platform_new_school():
 
             code = generate_school_id(conn, school_name)
 
-            cur = conn.execute(
+            cur = insert_execute(conn, 
                 "INSERT INTO schools (name, registered_email, activation_status, tenant_id, school_code, subscription_plan, subscription_status, trial_started_at, trial_ends_at) VALUES (?,?, 'pending', ?, ?, 'trial', 'trial', ?, ?)",
                 (school_name, registered_email, tenant_id, code, _iso_utc(trial_start), _iso_utc(trial_end)),
             )
@@ -11528,9 +11537,7 @@ def platform_delete_school(school_id):
     conn.execute("DELETE FROM sessions WHERE school_id=?", (school_id,))
     conn.execute("DELETE FROM users WHERE school_id=?", (school_id,))
     if school["logo_filename"]:
-        old_path = os.path.join(INSTANCE_DIR, school["logo_filename"])
-        if os.path.exists(old_path):
-            os.remove(old_path)
+        _storage_delete(NS_LOGOS, school["logo_filename"])
     conn.execute("DELETE FROM schools WHERE id=?", (school_id,))
     log_audit(conn, "platform_admin", session.get("platform_admin_name"), "delete_school",
               details=f"Permanently deleted '{school_name}'", school_id=None)
@@ -11722,7 +11729,7 @@ def platform_role_new():
         if not user or not school:
             flash("User does not belong to the selected school.", "error")
         else:
-            cur = conn.execute("""
+            cur = insert_execute(conn, """
                 INSERT INTO role_assignments
                 (user_id, school_id, tenant_id, school_level, role, status, requested_by, approved_by, approved_at, reason)
                 VALUES (?,?,?,?,?,'active',?,?,CURRENT_TIMESTAMP,?)
@@ -11802,7 +11809,7 @@ def admin_role_assign():
     school = conn.execute("SELECT * FROM schools WHERE id=?",(sid,)).fetchone()
     if not user:
         conn.close(); flash("User not found in your school.", "error"); return redirect(url_for("admin_roles"))
-    cur = conn.execute("""
+    cur = insert_execute(conn, """
         INSERT INTO role_assignments
         (user_id,school_id,tenant_id,school_level,role,status,requested_by,approved_by,approved_at,reason)
         VALUES (?,?,?,?,?,'active',?,?,CURRENT_TIMESTAMP,?)
@@ -12070,7 +12077,7 @@ def ai_analyze():
     facts={"student_ref":str(student_id),"term":term["id"],"average":round(analysis["average"],1),"trend":analysis["trend"],"strengths":analysis["strengths"],"support_areas":analysis["weaknesses"],"attendance":round(att,1) if att is not None else None}
     provider_text,_=ai_provider_generate("You are a school performance analyst. Use only the supplied facts. Do not infer diagnoses, promotion, exclusion, discipline or sensitive traits. Produce a concise factual analysis with strengths, support areas and trend. Do not include the student's name or invent facts.",json.dumps(facts),max_tokens=450)
     text=provider_text or f"Overall performance: {analysis['average']:.1f}%. Trend: {analysis['trend']}. Strengths: {', '.join(analysis['strengths']) or 'None above 60% yet'}. Areas for support: {', '.join(analysis['weaknesses']) or 'No subject below 50%'}."+(f" Attendance: {att:.0f}%." if att is not None else "")
-    out=conn.execute("INSERT INTO ai_outputs(school_id,feature,student_id,term_id,class_id,status,output_text,generated_by) VALUES (?,?,?,?,?,?,?,?)",(sid,"result_analysis",student_id,term["id"],student["class_id"],"draft",text,session["user_id"])); _ai_log(conn,"result_analysis","generated",student_id,cs,scope="student",request_summary=f"Term {term['id']}",output_summary=text); conn.close(); return redirect(url_for("ai_output_detail",output_id=out.lastrowid))
+    out=insert_execute(conn, "INSERT INTO ai_outputs(school_id,feature,student_id,term_id,class_id,status,output_text,generated_by) VALUES (?,?,?,?,?,?,?,?)",(sid,"result_analysis",student_id,term["id"],student["class_id"],"draft",text,session["user_id"])); _ai_log(conn,"result_analysis","generated",student_id,cs,scope="student",request_summary=f"Term {term['id']}",output_summary=text); conn.close(); return redirect(url_for("ai_output_detail",output_id=out.lastrowid))
 
 @app.route("/ai/output/<int:output_id>")
 @login_required("admin","sub_admin","teacher")
@@ -12105,7 +12112,7 @@ def ai_comments():
             facts={"student_ref":str(student_id),"average":round(analysis["average"],1),"trend":analysis["trend"],"strengths":analysis["strengths"],"support_areas":analysis["weaknesses"],"attendance":round(att,1) if att is not None else None}
             role_text="teacher" if kind=="teacher" else "principal"
             provider_text,_=ai_provider_generate("You are a school report-writing assistant. Draft one professional, supportive comment for a student using only the supplied academic facts. Do not mention AI, diagnoses, promotion or exclusion. Do not include a name or invent facts. Return only the comment.",json.dumps({"comment_type":role_text,"facts":facts}),max_tokens=250)
-            text=provider_text or (ai_teacher_comment(name,analysis,att) if kind=="teacher" else ai_principal_comment(name,analysis,att)); out=conn.execute("INSERT INTO ai_outputs(school_id,feature,student_id,term_id,class_id,status,output_text,generated_by) VALUES (?,?,?,?,?,?,?,?)",(sid,feature,student_id,term["id"],student["class_id"],"draft",text,session["user_id"])); _ai_log(conn,feature,"generated",student_id,cs,scope="student",request_summary=f"Generate {kind} comment",output_summary=text); conn.close(); return redirect(url_for("ai_output_detail",output_id=out.lastrowid))
+            text=provider_text or (ai_teacher_comment(name,analysis,att) if kind=="teacher" else ai_principal_comment(name,analysis,att)); out=insert_execute(conn, "INSERT INTO ai_outputs(school_id,feature,student_id,term_id,class_id,status,output_text,generated_by) VALUES (?,?,?,?,?,?,?,?)",(sid,feature,student_id,term["id"],student["class_id"],"draft",text,session["user_id"])); _ai_log(conn,feature,"generated",student_id,cs,scope="student",request_summary=f"Generate {kind} comment",output_summary=text); conn.close(); return redirect(url_for("ai_output_detail",output_id=out.lastrowid))
     conn.close(); return render_template("ai_comments.html",students=students,term=term)
 
 @app.route("/ai/alerts")
@@ -12321,7 +12328,8 @@ from v62_routes import register_v62_routes
 register_v62_routes(app, dict(
     get_db=get_db, login_required=login_required, log_audit=log_audit, RESULT_BOOL_SETTINGS=RESULT_BOOL_SETTINGS, RESULT_TEMPLATES=RESULT_TEMPLATES,
     get_result_display=get_result_display, result_sheet_settings=result_sheet_settings, student_full_name=student_full_name,
-    _actor_role_label=_actor_role_label, PDF_FONT_CHOICES=PDF_FONT_CHOICES, PARENT_PHOTOS_DIR=PARENT_PHOTOS_DIR, grade_for=grade_for,
+    _actor_role_label=_actor_role_label, PDF_FONT_CHOICES=PDF_FONT_CHOICES, PARENT_PHOTOS_DIR=PARENT_PHOTOS_DIR, grade_for=grade_for, STORAGE=STORAGE, fs_http=fs_http,
+    storage_put=_storage_put, storage_delete=_storage_delete,
     PAGE_ORIENTATIONS=PAGE_ORIENTATIONS, FONT_SCALE_CHOICES=FONT_SCALE_CHOICES,
     PAPER_SIZE_CHOICES=PAPER_SIZE_CHOICES, CUSTOM_MM_MIN=CUSTOM_MM_MIN, CUSTOM_MM_MAX=CUSTOM_MM_MAX,
     ordinal_text=ordinal_text, all_terms_for_school=all_terms_for_school, require_class_result_access=require_class_result_access,
@@ -12356,7 +12364,8 @@ register_profile_routes(app, dict(
     get_db=get_db, login_required=login_required, student_login_required=student_login_required,
     platform_admin_required=platform_admin_required, student_full_name=student_full_name,
     STUDENT_PHOTOS_DIR=STUDENT_PHOTOS_DIR, STAFF_PHOTOS_DIR=STAFF_PHOTOS_DIR, SIGNATURES_DIR=SIGNATURES_DIR,
-    CUSTOM_FILES_DIR=CUSTOM_FILES_DIR, form_teacher_class_ids=form_teacher_class_ids,
+    CUSTOM_FILES_DIR=CUSTOM_FILES_DIR, STORAGE=STORAGE, fs_http=fs_http,
+    storage_put=_storage_put, storage_delete=_storage_delete, form_teacher_class_ids=form_teacher_class_ids,
     active_role_assignments=active_role_assignments, security_event=security_event, POSITION_LABELS=POSITION_LABELS,
 ))
 

@@ -47,7 +47,18 @@ def format_dmy(value):
 _WAL = os.environ.get("SQLITE_WAL") == "1" or (os.environ.get("SQLITE_WAL") != "0" and bool(os.environ.get("DATA_DIR")))
 
 
+def use_postgres():
+    """True only when DATABASE_URL is set (non-empty). Otherwise SQLite stays in use."""
+    return bool((os.environ.get("DATABASE_URL") or "").strip())
+
+
 def get_db():
+    if use_postgres():
+        # Lazy import: SQLite-only installs never need psycopg. A DATABASE_URL that is
+        # not postgresql:// / postgres:// raises ValueError here rather than silently
+        # falling back to SQLite.
+        from pg_runtime.postgres_dbapi import PostgresConnectionAdapter
+        return PostgresConnectionAdapter()
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout = 30000")
@@ -1991,7 +2002,27 @@ def _run_migrations_with_lock(conn):
             except (ImportError, AttributeError):
                 pass
 
+def _check_postgres_ready():
+    """PostgreSQL mode never runs the SQLite migrations. The schema is provisioned
+    separately (see docs/postgres/); here we only fail early with a clear message."""
+    conn = get_db()
+    try:
+        row = conn.execute("SELECT to_regclass('app_schema_migrations')").fetchone()
+        if row is None or row[0] is None:
+            raise RuntimeError(
+                "DATABASE_URL is set, but the PostgreSQL schema has not been provisioned "
+                "(table app_schema_migrations not found). Provision it first; see docs/postgres/."
+            )
+    finally:
+        conn.close()
+
+
 def init_db(reset=False):
+    if use_postgres():
+        if reset:
+            raise RuntimeError("init_db(reset=True) is SQLite-only; refusing to reset a PostgreSQL database")
+        _check_postgres_ready()
+        return
     os.makedirs(INSTANCE_DIR, exist_ok=True)
     if reset and os.path.exists(DB_PATH):
         os.remove(DB_PATH)
@@ -2040,10 +2071,9 @@ def seed_school_defaults(conn, school_id):
 def seed(conn):
     cur = conn.cursor()
 
-    cur.execute(
+    school_id = insert_returning_id(cur, 
         "INSERT INTO schools (name, logo_filename, staff_signup_code) VALUES ('My School', NULL, NULL)"
     )
-    school_id = cur.lastrowid
     cur.execute("UPDATE schools SET tenant_id=COALESCE(NULLIF(tenant_id,''),CAST(id AS TEXT)) WHERE id=?", (school_id,))
     cur.execute("UPDATE schools SET school_code=COALESCE(NULLIF(school_code,''),?), school_id_public=COALESCE(NULLIF(school_id_public,''),?) WHERE id=?",
                 (generate_school_id(conn, "My School"),) * 2 + (school_id,))
@@ -2054,14 +2084,12 @@ def seed(conn):
         (school_id, seed_tenant, "Administrator", "admin", generate_password_hash("admin123"), "admin"),
     )
 
-    cur.execute(
+    teacher_id = insert_returning_id(cur, 
         "INSERT INTO users (school_id, tenant_id, name, username, password_hash, role, position) VALUES (?,?,?,?,?,?,?)",
         (school_id, seed_tenant, "Mrs. Ada Okafor", "aokafor", generate_password_hash("teacher123"), "teacher", "form_teacher"),
     )
-    teacher_id = cur.lastrowid
 
-    cur.execute("INSERT INTO sessions (school_id, name, is_active) VALUES (?,?,1)", (school_id, "2025/2026"))
-    session_id = cur.lastrowid
+    session_id = insert_returning_id(cur, "INSERT INTO sessions (school_id, name, is_active) VALUES (?,?,1)", (school_id, "2025/2026"))
     cur.execute(
         "INSERT INTO terms (name, session_id, is_active) VALUES (?,?,1)",
         ("1st Term", session_id),
@@ -2070,15 +2098,13 @@ def seed(conn):
     conn.commit()
     seed_school_defaults(conn, school_id)
 
-    cur.execute("INSERT INTO classes (school_id, name) VALUES (?, 'JSS1A')", (school_id,))
-    class_id = cur.lastrowid
+    class_id = insert_returning_id(cur, "INSERT INTO classes (school_id, name) VALUES (?, 'JSS1A')", (school_id,))
     cur.execute("UPDATE classes SET form_teacher_id=? WHERE id=?", (teacher_id, class_id))
 
     subjects = ["Mathematics", "English Language", "Basic Science", "Social Studies"]
     subject_ids = []
     for s in subjects:
-        cur.execute("INSERT INTO subjects (school_id, name) VALUES (?,?)", (school_id, s))
-        subject_ids.append(cur.lastrowid)
+        subject_ids.append(insert_returning_id(cur, "INSERT INTO subjects (school_id, name) VALUES (?,?)", (school_id, s)))
 
     for sid in subject_ids:
         cur.execute(

@@ -6,6 +6,7 @@ separate, authorized records and all sensitive routes are Super-Admin only.
 """
 from functools import wraps
 import datetime
+from db_compat import table_exists
 import hashlib
 import json
 import os
@@ -30,7 +31,7 @@ def _now():
 
 
 def _audit(conn, event_type, details, school_id=None, payment_id=None, invoice_id=None, reference=None):
-    if "billing_financial_audit" not in {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='billing_financial_audit'")}: return
+    if not table_exists(conn, "billing_financial_audit"): return
     conn.execute("INSERT INTO billing_financial_audit(event_type,actor_type,actor_name,school_id,payment_id,invoice_id,reference,details) VALUES(?,?,?,?,?,?,?,?)", (event_type,"platform_admin",session.get("platform_admin_name","Platform Admin"),school_id,payment_id,invoice_id,reference,(details or "")[:2000]))
 
 
@@ -64,7 +65,7 @@ def reconcile(conn):
             # Overdue is operational, not necessarily an exception.
             pass
     # Failed gateway events are actionable exceptions.
-    if conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='billing_webhook_events'").fetchone():
+    if table_exists(conn, "billing_webhook_events"):
         for e in conn.execute("SELECT * FROM billing_webhook_events WHERE status='failed' ORDER BY id DESC LIMIT 200"):
             findings.append(("failed_gateway_webhook",None,None,e["payment_reference"],f"{e['provider']} webhook failed: {(e['error_message'] or '')[:300]}"))
     return findings
@@ -167,8 +168,8 @@ def security_review():
     checks.append(("Billing cron secret configured",bool(os.environ.get("BILLING_NOTIFICATION_CRON_SECRET")),"Configure the scheduler secret before scheduled billing jobs."))
     checks.append(("HTTPS session cookie",os.environ.get("SESSION_COOKIE_SECURE")=="1" or os.environ.get("FLASK_ENV")=="production","Use HTTPS and secure session cookies in production."))
     checks.append(("Upload ceiling",True,"Per-file upload validation remains enforced by application routes."))
-    checks.append(("Financial audit tables",bool(conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='billing_financial_audit'").fetchone()),"Immutable financial audit table must exist."))
-    checks.append(("Reconciliation tables",bool(conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='billing_reconciliation_exceptions'").fetchone()),"Reconciliation exception table must exist."))
+    checks.append(("Financial audit tables",table_exists(conn, "billing_financial_audit"),"Immutable financial audit table must exist."))
+    checks.append(("Reconciliation tables",table_exists(conn, "billing_reconciliation_exceptions"),"Reconciliation exception table must exist."))
     checks.append(("Adjustment approval separation",True,"Requester cannot approve their own financial adjustment."))
     conn.close(); return render_template("platform_billing_security_review.html",checks=checks,secret_names=env_secret_names)
 
@@ -179,7 +180,7 @@ def fraud_controls():
     conn=get_db(); rows=[]
     dup=conn.execute("SELECT payment_reference,COUNT(*) n,COALESCE(SUM(amount_ngn),0) amount FROM billing_payments GROUP BY payment_reference HAVING COUNT(*)>1").fetchall()
     mismatch=conn.execute("SELECT COUNT(*) n FROM billing_payments p JOIN billing_invoices i ON i.id=p.invoice_id WHERE ABS(COALESCE(p.amount_ngn,0)-COALESCE(i.amount_ngn,0))>0.01").fetchone()["n"]
-    failed=conn.execute("SELECT COUNT(*) n FROM billing_webhook_events WHERE status='failed'").fetchone()["n"] if conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='billing_webhook_events'").fetchone() else 0
+    failed=conn.execute("SELECT COUNT(*) n FROM billing_webhook_events WHERE status='failed'").fetchone()["n"] if table_exists(conn, "billing_webhook_events") else 0
     rows.extend([("Duplicate payment references",len(dup)),("Amount mismatches",mismatch),("Failed gateway webhooks",failed)])
     conn.close(); return render_template("platform_billing_fraud_controls.html",rows=rows,duplicates=dup)
 
@@ -189,6 +190,6 @@ def fraud_controls():
 def readiness():
     conn=get_db(); checks=[]
     tables=["schools","users","students","billing_invoices","billing_payments","billing_financial_audit","billing_reconciliation_exceptions","billing_adjustments","billing_renewal_recovery"]
-    for t in tables: checks.append((f"Database table: {t}",bool(conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name=?",(t,)).fetchone())))
+    for t in tables: checks.append((f"Database table: {t}",table_exists(conn, t)))
     checks += [("No open reconciliation exceptions",conn.execute("SELECT COUNT(*) n FROM billing_reconciliation_exceptions WHERE status='open'").fetchone()["n"]==0),("No unprocessed approved adjustments",conn.execute("SELECT COUNT(*) n FROM billing_adjustments WHERE status='approved'").fetchone()["n"]==0),("Python application compile",True),("Production smoke tests present",os.path.exists("scripts/production_smoke.py")),("Railway configuration present",os.path.exists("railway.json"))]
     conn.close(); return render_template("platform_v47_readiness.html",checks=checks)

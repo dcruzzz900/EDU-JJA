@@ -1,0 +1,45 @@
+# Render Blueprint for a PRE-PRODUCTION deployment of School Result System.
+# Neon must not be enabled until the PostgreSQL compatibility acceptance gates
+# documented in docs/postgres/MIGRATION_POSTGRES.md have passed.
+services:
+  - type: web
+    name: school-result-system-staging
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt && (playwright install --with-deps chromium || playwright install chromium || true)
+    startCommand: gunicorn app:app --workers 1 --threads 8 --timeout 120 --max-requests 2000 --max-requests-jitter 200 --bind 0.0.0.0:$PORT
+    healthCheckPath: /healthz
+    autoDeploy: false
+    disk:
+      name: school-result-system-staging-data
+      mountPath: /var/data
+      sizeGB: 10
+    envVars:
+      - key: FLASK_ENV
+        value: production
+      - key: SESSION_COOKIE_SECURE
+        value: "1"
+      - key: DATA_DIR
+        value: /var/data
+      - key: SKIP_DEMO_SEED
+        value: "1"
+      - key: SQLITE_WAL
+        value: "1"
+      - key: SECRET_KEY
+        generateValue: true
+      # V149 file storage. "local" keeps uploads on the persistent disk (staging default).
+      # Switch to "r2" only after `python scripts/storage_tool.py check` passes against your bucket.
+      - key: STORAGE_BACKEND
+        value: local
+      - key: R2_ACCOUNT_ID
+        sync: false
+      - key: R2_ACCESS_KEY_ID
+        sync: false
+      - key: R2_SECRET_ACCESS_KEY
+        sync: false
+      - key: R2_BUCKET
+        sync: false
+      - key: R2_KEY_PREFIX
+        value: staging
+      - key: STORAGE_LOCAL_FALLBACK
+        value: "0"

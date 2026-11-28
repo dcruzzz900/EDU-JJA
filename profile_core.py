@@ -480,11 +480,16 @@ def save_custom(conn, school_id, tenant_id, entity_type, entity_id, updates, fie
             errors[f"cf_{fid}"] = f"{f['label']}: this value is already used by another {entity_type} in your school."
             continue
         if blob is not None:
-            os.makedirs(files_dir, exist_ok=True)
             stored = json.loads(val)["stored"]
-            with open(os.path.join(files_dir, stored), "wb") as fh:
-                fh.write(blob)
-            written.append(os.path.join(files_dir, stored))
+            if hasattr(files_dir, "put"):
+                # V149: files_dir may be the shared storage object; entries are (namespace, key) pairs.
+                files_dir.put("custom_field_files", stored, blob)
+                written.append(("custom_field_files", stored))
+            else:
+                os.makedirs(files_dir, exist_ok=True)
+                with open(os.path.join(files_dir, stored), "wb") as fh:
+                    fh.write(blob)
+                written.append(os.path.join(files_dir, stored))
     return errors, written, replaced
 
 

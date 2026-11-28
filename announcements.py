@@ -11,6 +11,7 @@ import datetime
 import time
 
 from flask import abort, flash, redirect, render_template, request, session, url_for
+from db_compat import insert_execute
 
 AUDIENCES = (("all", "Everyone"), ("admin", "School administrators"), ("teacher", "Teachers / form teachers"),
              ("accountant", "Accountants / bursars"), ("registrar", "Registrars / admissions officers"), ("staff", "Other staff"),
@@ -203,7 +204,7 @@ def register_announcements(app, h):
             for e in errors:
                 flash(e, "error")
             return None
-        cur = conn.execute(
+        cur = insert_execute(conn, 
             "INSERT INTO announcements(school_id, title, message, audience, level, dismissible, display_seconds, starts_at, expires_at, created_by, created_by_label) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             (school_id, title, message, audience, level, dismissible, display_seconds, _fmt(starts) if starts else None, _fmt(expires), created_by, role_label))
         return cur.lastrowid

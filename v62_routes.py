@@ -40,6 +40,8 @@ def register_v62_routes(app, h):
     actor_role_label = h["_actor_role_label"]
     PDF_FONT_CHOICES = h["PDF_FONT_CHOICES"]
     PARENT_PHOTOS_DIR = h["PARENT_PHOTOS_DIR"]
+    STORAGE = h["STORAGE"]
+    fs_http = h["fs_http"]
     PAGE_ORIENTATIONS = h["PAGE_ORIENTATIONS"]
     FONT_SCALE_CHOICES = h["FONT_SCALE_CHOICES"]
     PAPER_SIZE_CHOICES = h["PAPER_SIZE_CHOICES"]
@@ -420,7 +422,7 @@ def register_v62_routes(app, h):
             conn.close()
         if not p or not p["photo_filename"]:
             return "", 404
-        return send_from_directory(PARENT_PHOTOS_DIR, p["photo_filename"])
+        return fs_http.serve(STORAGE, "parent_photos", p["photo_filename"])
 
     @app.route("/parent/profile", methods=["GET", "POST"])
     @h["parent_login_required"]
@@ -439,19 +441,20 @@ def register_v62_routes(app, h):
                 if not error and blob is None and not request.form.get("remove_photo"):
                     error = "Choose a photograph to upload."
                 if not error:
-                    os.makedirs(PARENT_PHOTOS_DIR, exist_ok=True)
                     old = p["photo_filename"]
                     new_name = None
                     if blob is not None:
                         new_name = f"parent_{p['id']}_{uuid.uuid4().hex[:8]}.jpg"
-                        with open(os.path.join(PARENT_PHOTOS_DIR, new_name), "wb") as fh:
-                            fh.write(fit_passport(blob))      # V107: same 4:5 passport frame as students and staff
+                        try:
+                            STORAGE.put("parent_photos", new_name, fit_passport(blob), "image/jpeg")      # V107: same 4:5 passport frame as students and staff
+                        except Exception:
+                            return render_template("parent_profile_self.html", p=p, error="The photograph could not be saved right now. Please try again."), 503
                     conn.execute("UPDATE parent_accounts SET photo_filename=? WHERE id=? AND school_id=?", (new_name, p["id"], sid()))
                     conn.commit()
                     if old:
                         try:
-                            os.remove(os.path.join(PARENT_PHOTOS_DIR, old))
-                        except OSError:
+                            STORAGE.delete("parent_photos", old)
+                        except Exception:
                             pass
                     flash("Profile saved successfully.", "success")
                     return redirect(url_for("parent_self_profile"))
@@ -469,4 +472,4 @@ def register_v62_routes(app, h):
             conn.close()
         if not p or not p["photo_filename"]:
             return "", 404
-        return send_from_directory(PARENT_PHOTOS_DIR, p["photo_filename"])
+        return fs_http.serve(STORAGE, "parent_photos", p["photo_filename"])

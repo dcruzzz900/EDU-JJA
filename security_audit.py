@@ -5,16 +5,15 @@ names, scores, passwords, device secrets, SMTP credentials, or other school
 content to the platform administrator.
 """
 from collections import Counter
+from db_compat import table_columns, table_names
 
 
 def _tables(conn):
-    return [r["name"] for r in conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
-    ).fetchall()]
+    return table_names(conn)
 
 
 def _cols(conn, table):
-    return {r["name"] for r in conn.execute(f'PRAGMA table_info("{table}")').fetchall()}
+    return table_columns(conn, table)
 
 
 def run_security_audit(conn):
@@ -74,8 +73,7 @@ def run_security_audit(conn):
             WHERE cs.teacher_id IS NOT NULL AND c.school_id != u.school_id""", "class-subject assignments link a teacher from another school."),
         ("STUDENT_CLASS_MISMATCH", "students", """
             SELECT COUNT(*) c FROM students st JOIN classes c ON c.id=st.class_id
-            WHERE 'school_id' IN (SELECT name FROM pragma_table_info('students'))
-              AND st.school_id != c.school_id""", "student school and class school disagree."),
+            WHERE st.school_id != c.school_id""", "student school and class school disagree."),
         ("SCORE_STUDENT_SUBJECT_MISMATCH", "scores", """
             SELECT COUNT(*) c FROM scores sc
             JOIN students st ON st.id=sc.student_id
