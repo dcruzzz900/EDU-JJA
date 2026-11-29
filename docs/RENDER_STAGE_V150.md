@@ -32,3 +32,8 @@ PostgreSQL. Keep Render on SQLite (+ disk) until the remaining batches and a liv
 2. Start the app against that branch (`DATABASE_URL`, pooled host) and run `scripts/production_smoke.py` plus the scenario suites.
 3. Fix whatever fails, in batches; then rehearse `tools/migrate_sqlite_to_postgres.py` (dry run, row counts, checksums).
 4. Only then cut Render over.
+
+## Addendum: live runner fix (baseline execution)
+See `docs/postgres/NEON_TESTING.md` ("V150 fix"). The runner now executes whole multi-statement scripts safely on psycopg 3.3.x, keeps the
+scratch schema isolated and verified, and proves `public` was untouched. **Not yet re-run against Neon** - that run needs your connection string.
+Production provisioning remains blocked until the baseline, migration, rerun/idempotency, SQL-file and parity stages all pass live.
