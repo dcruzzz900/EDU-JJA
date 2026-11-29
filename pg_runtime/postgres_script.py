@@ -85,11 +85,16 @@ def assert_isolated(raw: Any, schema: str) -> None:
         )
 
 
+# pg_class.relkind is the internal single-byte type "char", and relname / proname are type "name". Concatenating them
+# with an untyped literal raises  AmbiguousFunction: operator is not unique: unknown || "char"  on PostgreSQL, so EVERY
+# catalog column in a concatenation is cast to text explicitly (literals too).
 _FOOTPRINT_SQL = (
-    "SELECT 'rel:' || c.relkind::text || ':' || c.relname::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+    "SELECT 'rel:'::text || c.relkind::text || ':'::text || c.relname::text FROM pg_class c "
+    "JOIN pg_namespace n ON n.oid = c.relnamespace "
     "WHERE n.nspname = 'public' AND c.relkind IN ('r','p','v','m','S','f') "
     "UNION ALL "
-    "SELECT 'fn:' || p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'public' "
+    "SELECT 'fn:'::text || p.proname::text FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
+    "WHERE n.nspname = 'public' "
     "ORDER BY 1"
 )
 
