@@ -86,7 +86,7 @@ def assert_isolated(raw: Any, schema: str) -> None:
 
 
 _FOOTPRINT_SQL = (
-    "SELECT 'rel:' || c.relkind || ':' || c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+    "SELECT 'rel:' || c.relkind::text || ':' || c.relname::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
     "WHERE n.nspname = 'public' AND c.relkind IN ('r','p','v','m','S','f') "
     "UNION ALL "
     "SELECT 'fn:' || p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'public' "
