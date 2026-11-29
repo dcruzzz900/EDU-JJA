@@ -99,9 +99,8 @@ class LiveConn:
 
 
 def quote_ident(name: str) -> str:
-    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
-        raise ValueError(f"unsafe schema name: {name!r}")
-    return '"' + name + '"'
+    from pg_runtime.postgres_script import quote_schema
+    return quote_schema(name)
 
 
 # --------------------------------------------------------------------------- stages
@@ -123,11 +122,18 @@ def load_migrations() -> list[PostgresMigration]:
     return sorted(POSTGRES_MIGRATIONS, key=lambda m: m.version)
 
 
-def run_script_file(raw, path: Path) -> dict[str, Any]:
-    """Execute a whole .sql file in its own transaction via the raw cursor (no placeholder rewriting)."""
+def run_script_file(raw, path: Path, schema: str | None = None) -> dict[str, Any]:
+    """Execute a whole .sql file in its own transaction.
+
+    The file goes to PostgreSQL unsplit through the simple-query protocol (pg_runtime.postgres_script), so multiple
+    commands, ``$$`` bodies and ``%`` characters are safe, and the connection's prepare_threshold=0 does not apply.
+    When ``schema`` is given, the search_path isolation is verified first so nothing can land in ``public``."""
+    from pg_runtime.postgres_script import assert_isolated, execute_script
     t0 = time.time()
     try:
-        raw.cursor().execute(path.read_text(encoding="utf-8"))
+        if schema is not None:
+            assert_isolated(raw, schema)
+        execute_script(raw, path.read_text(encoding="utf-8"))
         raw.commit()
         return {"file": path.name, "ok": True, "seconds": round(time.time() - t0, 3)}
     except Exception as exc:
@@ -252,6 +258,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--confirm-scratch", action="store_true", help="required: acknowledges this is a scratch database")
     ap.add_argument("--drop-schema", action="store_true", help="drop the created schema at the end")
     ap.add_argument("--dry-run", action="store_true", help="validate inputs only; no database needed")
+    ap.add_argument("--allow-pooler", action="store_true",
+                    help="allow Neon's pooled (-pooler) host; NOT recommended: search_path isolation is not guaranteed")
     args = ap.parse_args(argv)
 
     if args.dry_run:
@@ -260,6 +268,13 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("set DATABASE_URL (or pass --dsn)")
     if not args.confirm_scratch:
         ap.error("pass --confirm-scratch to confirm the target database is disposable")
+    from pg_runtime.postgres_script import (assert_isolated, footprint_changes, is_pooled_dsn, public_footprint,
+                                            set_isolated_search_path)
+    if is_pooled_dsn(args.dsn) and not args.allow_pooler:
+        print("refusing to run: the DSN uses Neon's pooled host (-pooler). Schema isolation relies on a session "
+              "search_path, which a transaction pooler does not guarantee. Use the DIRECT host "
+              "(or pass --allow-pooler to override, at your own risk).", file=sys.stderr)
+        return 3
     try:
         import psycopg
         from pg_runtime.postgres_dbapi import hybrid_row_factory
@@ -273,8 +288,7 @@ def main(argv: list[str] | None = None) -> int:
     schema_q = quote_ident(args.schema)
 
     try:
-        raw = psycopg.connect(args.dsn, row_factory=hybrid_row_factory, prepare_threshold=0,
-                              connect_timeout=10, options=f"-c search_path={args.schema}")
+        raw = psycopg.connect(args.dsn, row_factory=hybrid_row_factory, prepare_threshold=0, connect_timeout=10)
     except Exception as exc:
         print(f"cannot connect: {describe_error(exc)}", file=sys.stderr)
         return 3
@@ -286,8 +300,11 @@ def main(argv: list[str] | None = None) -> int:
         if exists:
             print(f"schema {args.schema!r} already exists; refusing to reuse it", file=sys.stderr)
             return 3
+        public_before = public_footprint(raw)
         raw.cursor().execute(f"CREATE SCHEMA {schema_q}")
+        set_isolated_search_path(raw, args.schema)          # only the scratch schema; verified before every script
         raw.commit()
+        assert_isolated(raw, args.schema)
         version = raw.cursor().execute("SHOW server_version").fetchone()[0]
         rep.data.update({"server_version": version, "schema": args.schema, "mode": args.mode,
                          "psycopg": psycopg.__version__})
@@ -297,7 +314,7 @@ def main(argv: list[str] | None = None) -> int:
         migs = load_migrations()
 
         t0 = time.time()
-        base = run_script_file(raw, ROOT / "database" / "postgres" / "postgres_schema_base.sql")
+        base = run_script_file(raw, ROOT / "database" / "postgres" / "postgres_schema_base.sql", args.schema)
         rep.stage("base", base["ok"], time.time() - t0, result=base,
                   headline="" if base["ok"] else "baseline schema failed; later stages are meaningless")
         if not base["ok"]:
@@ -313,7 +330,7 @@ def main(argv: list[str] | None = None) -> int:
             t0 = time.time()
             res = migrate(conn, first, args.mode)
             if args.sql_before_sync and not res["failures"]:
-                mid = [run_script_file(raw, p) for p in sql_paths]
+                mid = [run_script_file(raw, p, args.schema) for p in sql_paths]
                 rep.stage("sql_before_sync", all(r["ok"] for r in mid), 0.0, files=mid)
                 res2 = migrate(conn, second, args.mode)
                 res["applied"] += res2["applied"]
@@ -344,7 +361,7 @@ def main(argv: list[str] | None = None) -> int:
 
                 if sql_paths:
                     t0 = time.time()
-                    results = [run_script_file(raw, p) for p in sql_paths]
+                    results = [run_script_file(raw, p, args.schema) for p in sql_paths]
                     bad = [r for r in results if not r["ok"]]
                     rep.stage("sql_files", not bad, time.time() - t0, files=results,
                               headline=f"{len(results) - len(bad)}/{len(results)} files applied")
@@ -354,6 +371,18 @@ def main(argv: list[str] | None = None) -> int:
                 probes = run_probes(conn)
                 rep.stage("probes", all(p["ok"] for p in probes), time.time() - t0, probes=probes)
                 exit_code = exit_code or (0 if all(p["ok"] for p in probes) else 2)
+
+        t0 = time.time()
+        try:
+            raw.rollback()
+            changes = footprint_changes(public_before, public_footprint(raw))
+            clean = not changes["added"] and not changes["removed"]
+            rep.stage("public_untouched", clean, time.time() - t0, changes=changes,
+                      headline="public schema unchanged" if clean else "OBJECTS LEAKED INTO / CHANGED IN public")
+            exit_code = exit_code or (0 if clean else 2)
+        except Exception as exc:
+            rep.stage("public_untouched", False, time.time() - t0, error=describe_error(exc))
+            exit_code = exit_code or 2
 
         if not args.skip_parity:
             t0 = time.time()
