@@ -303,3 +303,22 @@ def test_runner_refuses_the_pooled_host_before_connecting(monkeypatch, tmp_path)
 def test_runner_source_no_longer_executes_files_through_a_prepared_cursor():
     src = (ROOT / "tools" / "run_postgres_migrations_live.py").read_text(encoding="utf-8")
     assert "raw.cursor().execute(path.read_text" not in src and "options=f" not in src
+
+
+# ------------------------------------------------------------------ footprint query typing (Neon: unknown || "char")
+def test_footprint_query_casts_every_catalog_column_in_a_concatenation_to_text():
+    sql = ps._FOOTPRINT_SQL
+    assert "c.relkind::text" in sql and "c.relname::text" in sql and "p.proname::text" in sql
+    assert "'rel:'::text || c.relkind::text || ':'::text || c.relname::text" in sql
+    # no catalog column (relkind is "char"; relname/proname are "name") may sit next to || without a ::text cast
+    for col in ("relkind", "relname", "proname"):
+        for m in re.finditer(rf"(\|\|\s*\w+\.{col}\b(?!::text))|(\b\w+\.{col}(?!::text)\s*\|\|)", sql):
+            raise AssertionError(f"uncast {col} in concatenation: {m.group(0)!r}")
+    assert re.search(r"'rel:'(?!::text)\s*\|\|", sql) is None and re.search(r"'fn:'(?!::text)\s*\|\|", sql) is None
+
+
+def test_public_footprint_returns_plain_strings_from_the_query():
+    raw = FakeRaw(leak=True)
+    raw.created = True
+    assert ps.public_footprint(raw) == ["rel:r:leaked_table"]
+    assert raw.log[-1] == ps._FOOTPRINT_SQL
