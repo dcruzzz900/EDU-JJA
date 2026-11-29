@@ -39,3 +39,22 @@ credentials. Do not paste your connection string anywhere.
 1. Wire `db.get_db()` to PostgreSQL when `DATABASE_URL` is set (SQLite stays the default).
 2. Convert app SQL in batches (`python tools/pg_compat_audit.py --list`), starting with `app.py`.
 3. Rehearse the data copy: `python tools/migrate_sqlite_to_postgres.py --sqlite instance/school.db` (dry run first).
+
+## V150 fix: baseline "cannot insert multiple commands into a prepared statement"
+**Cause.** `tools/run_postgres_migrations_live.py` connects with `prepare_threshold=0` (every statement is server-prepared) and sent each
+whole `.sql` file through one `cursor.execute(text)`. A prepared statement may hold only one command, so psycopg 3 / PostgreSQL rejected the
+multi-statement baseline.
+
+**Fix.** Files are now executed by `pg_runtime/postgres_script.py::execute_script`: the complete text goes to PostgreSQL through the simple-query
+protocol (`psycopg.ClientCursor`; fallback `execute(..., prepare=False)`). The file is never split on `;`, so `$$` function/trigger bodies and
+literals are parsed by PostgreSQL itself, and no parameters are passed, so `%` in `RAISE EXCEPTION '... %'` stays literal. Each file is still one
+transaction (commit on success, rollback on failure). Parameterised statements still use the qmark->`%s` adapter. The SQL files are unchanged.
+
+**Isolation (hardened).**
+- The startup `options=-c search_path=...` was removed (Neon's pooled host does not accept it). After `CREATE SCHEMA` the runner runs
+  `SET search_path TO "<scratch schema>"` (no `public` fallback) and verifies `current_schema()` / `current_schemas(false)` before EVERY script.
+- A DSN containing `-pooler` is refused (use the **direct** Neon host); override only with `--allow-pooler`.
+- A new stage `public_untouched` compares the tables/views/sequences/functions in `public` before and after the run; any change fails the run.
+
+Tests: `tests/postgres/test_v150_script_execution.py` (fake connection only - proves the runner's behaviour, NOT Neon's).
+The next real evidence is a fresh live run: `python tools/run_postgres_migrations_live.py --confirm-scratch --mode each --drop-schema`.
