@@ -29,7 +29,7 @@ def test_metadata_and_registry():
     m=migration()
     assert (m.version,m.name,m.source)==(102,MIGRATION_NAME,MIGRATION_SOURCE)
     assert MIGRATION_VERSION==102 and MIGRATION_NAME=="create_activation_attempts"
-    assert [x.version for x in POSTGRES_MIGRATIONS]==list(range(100, 188))
+    assert [x.version for x in POSTGRES_MIGRATIONS]==list(range(100, 190))
 
 def test_creates_reviewed_table_shape():
     c=FakeConnection(); apply_activation_attempts(c)

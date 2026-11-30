@@ -9,8 +9,8 @@ def test_migration_identity_and_registry():
     assert item.version == 159
     assert item.name == "create_ui_preferences"
     assert MIGRATION_VERSION == 159
-    assert POSTGRES_MIGRATIONS[-29].version == 159
-    assert [m.version for m in POSTGRES_MIGRATIONS] == list(range(100, 188))
+    assert POSTGRES_MIGRATIONS[-31].version == 159
+    assert [m.version for m in POSTGRES_MIGRATIONS] == list(range(100, 190))
 
 
 def test_effective_sqlite_schema_shape_is_preserved():

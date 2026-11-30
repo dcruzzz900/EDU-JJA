@@ -64,7 +64,7 @@ class FakeConnection:
 def test_migration_registered_in_order():
     assert MIGRATION_VERSION == 128
     assert MIGRATION_NAME == "create_class_timetable_preferences_v2"
-    assert [item.version for item in POSTGRES_MIGRATIONS] == list(range(100, 188))
+    assert [item.version for item in POSTGRES_MIGRATIONS] == list(range(100, 190))
     assert next(item for item in POSTGRES_MIGRATIONS if item.version == 128).name == MIGRATION_NAME
     assert migration().version == 128
 

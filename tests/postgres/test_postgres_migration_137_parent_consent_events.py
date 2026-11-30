@@ -45,7 +45,7 @@ class FakeConnection:
             return Result(self.columns)
         if "information_schema.table_constraints" in sql and "JOIN" in sql:
             return Result(self.fks)
-        if "information_schema.table_constraints" in sql:
+        if "information_schema.table_constraints" in sql or "FROM pg_constraint c" in sql:
             return Result(self.constraints)
         if "FROM pg_indexes" in sql:
             return Result(self.indexes)
@@ -57,7 +57,7 @@ class FakeConnection:
 def test_registry_and_migration_identity():
     assert MIGRATION_VERSION == 137
     assert MIGRATION_NAME == "create_parent_consent_events"
-    assert [item.version for item in POSTGRES_MIGRATIONS] == list(range(100, 188))
+    assert [item.version for item in POSTGRES_MIGRATIONS] == list(range(100, 190))
     assert next(item for item in POSTGRES_MIGRATIONS if item.version == 137).name == MIGRATION_NAME
     assert migration().version == 137
 

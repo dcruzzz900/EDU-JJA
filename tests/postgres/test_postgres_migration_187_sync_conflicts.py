@@ -55,8 +55,8 @@ class FakeConnection:
 def test_registry_and_migration_identity():
     assert MIGRATION_VERSION == 187
     assert MIGRATION_NAME == "create_sync_conflicts"
-    assert POSTGRES_MIGRATIONS[-1].version == 187
-    assert [m.version for m in POSTGRES_MIGRATIONS] == list(range(100, 188))
+    assert POSTGRES_MIGRATIONS[-3].version == 187
+    assert [m.version for m in POSTGRES_MIGRATIONS] == list(range(100, 190))
     assert migration().version == 187
 
 

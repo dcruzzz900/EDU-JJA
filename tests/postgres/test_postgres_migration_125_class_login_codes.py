@@ -50,7 +50,7 @@ class FakeConnection:
 def test_class_login_codes_registered_in_order():
     assert MIGRATION_VERSION == 125
     assert MIGRATION_NAME == "create_class_login_codes"
-    assert [item.version for item in POSTGRES_MIGRATIONS] == list(range(100, 188))
+    assert [item.version for item in POSTGRES_MIGRATIONS] == list(range(100, 190))
     assert next(item for item in POSTGRES_MIGRATIONS if item.version == 125).name == MIGRATION_NAME
     assert migration().version == 125
 

@@ -9,12 +9,12 @@ def test_migration_identity_and_registry():
     assert item.version == 149
     assert item.name == "create_result_publication"
     assert MIGRATION_VERSION == 149
-    assert POSTGRES_MIGRATIONS[-39].version == 149
-    assert [m.version for m in POSTGRES_MIGRATIONS] == list(range(100, 188))
+    assert POSTGRES_MIGRATIONS[-41].version == 149
+    assert [m.version for m in POSTGRES_MIGRATIONS] == list(range(100, 190))
 
 
 def test_source_schema_matches_sqlite_definition():
-    assert len(_EXPECTED_COLUMNS) == 18
+    assert len(_EXPECTED_COLUMNS) == 17
     sql = MIGRATION_STATEMENTS[0]
     for column in ("school_id", "tenant_id", "class_id", "term_id", "submitted_by", "reviewed_by",
                    "approved_by", "published_by", "last_reason", "updated_by", "updated_at"):

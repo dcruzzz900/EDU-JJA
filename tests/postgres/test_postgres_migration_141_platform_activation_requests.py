@@ -49,7 +49,7 @@ class FakeConnection:
 def test_registry_and_metadata():
     assert MIGRATION_VERSION == 141
     assert MIGRATION_NAME == "create_platform_activation_requests"
-    assert [item.version for item in POSTGRES_MIGRATIONS] == list(range(100, 188))
+    assert [item.version for item in POSTGRES_MIGRATIONS] == list(range(100, 190))
     assert next(item for item in POSTGRES_MIGRATIONS if item.version == 141).name == MIGRATION_NAME
     assert migration().version == 141
     assert "REFERENCES schools(id)" in MIGRATION_SOURCE

@@ -43,7 +43,7 @@ class FakeConnection:
 def test_custom_field_options_registered_in_order():
     assert MIGRATION_VERSION == 126
     assert MIGRATION_NAME == "create_custom_field_options"
-    assert [item.version for item in POSTGRES_MIGRATIONS] == list(range(100, 188))
+    assert [item.version for item in POSTGRES_MIGRATIONS] == list(range(100, 190))
     assert next(item for item in POSTGRES_MIGRATIONS if item.version == 126).name == MIGRATION_NAME
     assert migration().version == 126
 

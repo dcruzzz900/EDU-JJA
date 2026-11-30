@@ -9,8 +9,8 @@ def test_migration_identity_and_registry():
     assert item.version == 150
     assert item.name == "create_result_publication_audit"
     assert MIGRATION_VERSION == 150
-    assert POSTGRES_MIGRATIONS[-38].version == 150
-    assert [m.version for m in POSTGRES_MIGRATIONS] == list(range(100, 188))
+    assert POSTGRES_MIGRATIONS[-40].version == 150
+    assert [m.version for m in POSTGRES_MIGRATIONS] == list(range(100, 190))
 
 
 def test_source_schema_matches_sqlite_definition():

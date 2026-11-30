@@ -52,7 +52,7 @@ class FakeConnection:
 def test_registry_and_metadata():
     assert MIGRATION_VERSION == 140
     assert MIGRATION_NAME == "create_password_reset_tokens"
-    assert [item.version for item in POSTGRES_MIGRATIONS] == list(range(100, 188))
+    assert [item.version for item in POSTGRES_MIGRATIONS] == list(range(100, 190))
     assert next(item for item in POSTGRES_MIGRATIONS if item.version == 140).name == MIGRATION_NAME
     assert migration().version == 140
     assert "account_type IN ('staff', 'parent')" in MIGRATION_SOURCE

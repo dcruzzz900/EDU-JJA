@@ -53,7 +53,7 @@ def test_migration_has_expected_version_and_name():
 
 
 def test_registry_contains_explicitly_reviewed_migrations_in_order():
-    assert [item.version for item in POSTGRES_MIGRATIONS] == list(range(100, 188))
+    assert [item.version for item in POSTGRES_MIGRATIONS] == list(range(100, 190))
 
 
 def test_creates_standalone_table_and_validates_shape():

@@ -10,7 +10,7 @@ from pg_migrations.postgres_migration_registry import POSTGRES_MIGRATIONS
 def test_announcements_migration_is_registered_in_order():
     assert MIGRATION_VERSION == 109
     assert MIGRATION_NAME == "create_announcements"
-    assert [item.version for item in POSTGRES_MIGRATIONS] == list(range(100, 188))
+    assert [item.version for item in POSTGRES_MIGRATIONS] == list(range(100, 190))
     assert next(item for item in POSTGRES_MIGRATIONS if item.version == MIGRATION_VERSION).name == MIGRATION_NAME
 
 

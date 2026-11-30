@@ -57,8 +57,8 @@ class FakeConnection:
 def test_registry_and_migration_identity():
     assert MIGRATION_VERSION == 178
     assert MIGRATION_NAME == "create_teacher_workload_profiles_v2"
-    assert POSTGRES_MIGRATIONS[-10].version == 178
-    assert [m.version for m in POSTGRES_MIGRATIONS] == list(range(100, 188))
+    assert POSTGRES_MIGRATIONS[-12].version == 178
+    assert [m.version for m in POSTGRES_MIGRATIONS] == list(range(100, 190))
     assert migration().version == 178
 
 

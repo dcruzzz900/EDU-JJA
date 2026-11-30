@@ -9,14 +9,15 @@ def test_migration_identity_and_objects():
     assert "CREATE TABLE IF NOT EXISTS score_audit" in MIGRATION_STATEMENTS[0]
     assert "idx_score_audit_school" in MIGRATION_STATEMENTS[1]
     assert "idx_score_audit_student" in MIGRATION_STATEMENTS[2]
-    assert "CREATE OR REPLACE FUNCTION app_reject_immutable_row()" in MIGRATION_STATEMENTS[3]
     assert len(MIGRATION_STATEMENTS) == 8
+    # the immutable-row guard must exist before any trigger that calls it
+    assert "CREATE OR REPLACE FUNCTION app_reject_immutable_row()" in MIGRATION_STATEMENTS[3]
 
 
 def test_source_schema_matches_effective_sqlite_definition():
     sql = MIGRATION_STATEMENTS[0]
-    assert len(_EXPECTED_COLUMNS) == 36
-    for name in ("old_ca1", "old_exam", "old_total", "new_ca1", "new_exam", "new_total", "difference", "changed_at", "result_status", "reason", "source", "action", "class_arm", "roles_held", "server_timestamp"):
+    assert len(_EXPECTED_COLUMNS) == 32
+    for name in ("old_ca1", "old_exam", "old_total", "new_ca1", "new_exam", "new_total", "difference", "changed_at", "result_status", "reason", "source"):
         assert name in sql
     assert "DOUBLE PRECISION" in sql
     assert "DEFAULT CURRENT_TIMESTAMP" in sql

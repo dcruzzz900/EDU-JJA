@@ -9,8 +9,8 @@ def test_migration_identity_and_registry():
     assert item.version == 151
     assert item.name == "create_result_workflow_permissions"
     assert MIGRATION_VERSION == 151
-    assert POSTGRES_MIGRATIONS[-37].version == 151
-    assert [m.version for m in POSTGRES_MIGRATIONS] == list(range(100, 188))
+    assert POSTGRES_MIGRATIONS[-39].version == 151
+    assert [m.version for m in POSTGRES_MIGRATIONS] == list(range(100, 190))
 
 
 def test_source_schema_matches_effective_sqlite_definition():
