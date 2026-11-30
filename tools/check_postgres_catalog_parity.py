@@ -74,6 +74,11 @@ def norm_default(value: str | None) -> str | None:
     s = re.sub(r"\s+", " ", s).lower()
     if s in {"now()", "current_timestamp()", "transaction_timestamp()"}:
         s = "current_timestamp"
+    # SQLite strftime('%Y-%m-%dT%H:%M:%SZ','now') and its PostgreSQL port
+    # to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') are the same value.
+    if re.fullmatch(r"strftime\('%y-%m-%dt%h:%m:%sz', ?'now'\)", s) or (
+            "to_char(" in s and "clock_timestamp()" in s and 'yyyy-mm-dd"t"hh24:mi:ss"z"' in s.replace("\\'", "'")):
+        s = "utc-iso8601-now"
     return s
 
 
@@ -110,8 +115,40 @@ def index_columns(raw: str) -> tuple[list[str], bool]:
     return cols, plain
 
 
-_SQLITE_IDX = re.compile(r"ON\s+\"?[A-Za-z0-9_]+\"?\s*\((.*)\)\s*(?:WHERE\s+(.*))?$", re.I | re.S)
-_PG_IDX = re.compile(r"USING\s+\w+\s*\((.*)\)\s*(?:WHERE\s+(.*))?$", re.I | re.S)
+# Prefix patterns only. The column list is the FIRST balanced (...) group after the prefix and anything after
+# it is the WHERE clause. (A greedy ``\((.*)\)`` swallows the WHERE clause's own parentheses, which mis-parsed
+# every partial index and made PostgreSQL's ``... WHERE ((x IS NOT NULL) AND ...)`` look non-partial.)
+_SQLITE_IDX = re.compile(r"ON\s+\"?[A-Za-z0-9_]+\"?\s*(?=\()", re.I)
+_PG_IDX = re.compile(r"USING\s+\w+\s*(?=\()", re.I)
+
+
+# Reviewed one-off consolidations (source trigger -> PostgreSQL trigger that implements it). The SQLite
+# trg_students_stamp_tenant stamps school_id AND tenant_id from the class; PostgreSQL's
+# app_stamp_tenant_students (trg_students_tenant_stamp_pg) does both in one BEFORE INSERT trigger.
+REVIEWED_TRIGGER_ALIASES = {"trg_students_stamp_tenant": "trg_students_tenant_stamp_pg"}
+
+
+def parse_index_def(prefix: "re.Pattern[str]", sql: str) -> tuple[str, str | None] | None:
+    """Return (column-list text, WHERE text or None) for an index definition, or None if unparseable."""
+    m = prefix.search(sql)
+    if not m:
+        return None
+    start, depth, quote = m.end(), 0, None
+    for i in range(start, len(sql)):
+        ch = sql[i]
+        if quote:
+            quote = None if ch == quote else quote
+        elif ch in "'\"":
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                rest = sql[i + 1:].strip()
+                w = re.match(r"WHERE\s+(.*)$", rest, re.I | re.S)
+                return sql[start + 1:i], (w.group(1).strip() if w else None)
+    return None
 
 
 # --------------------------------------------------------------------------- expected side
@@ -146,8 +183,8 @@ def load_expected(snapshot_path: Path) -> dict[str, Any]:
         for ix in t["indexes"]:
             if ix["origin"] == "c":
                 sql = idx_sql.get(ix["name"], "")
-                m = _SQLITE_IDX.search(sql.strip().rstrip(";"))
-                cols_, plain = index_columns(m.group(1)) if m else ([], False)
+                m = parse_index_def(_SQLITE_IDX, sql.strip().rstrip(";"))
+                cols_, plain = index_columns(m[0]) if m else ([], False)
                 indexes[ix["name"]] = {"unique": bool(ix["unique"]), "cols": cols_, "plain": plain,
                                        "partial": bool(ix["partial"])}
             elif ix["origin"] == "u":
@@ -155,6 +192,14 @@ def load_expected(snapshot_path: Path) -> dict[str, Any]:
         tables[t["name"]] = {"columns": cols, "pk": [n for _, n in sorted(pk)],
                              "fks": list(fks.values()), "indexes": indexes,
                              "auto_unique_count": auto_unique}
+    # SQLite table rebuilds (ALTER TABLE x RENAME TO x_old; CREATE TABLE x ...; DROP TABLE x_old) leave child foreign
+    # keys pointing at the dropped "x_old". That is a dangling reference in SQLite, not a requirement: the
+    # PostgreSQL FK must target the live table. Rewrite such targets (only when "<base>" exists).
+    for t in tables.values():
+        for fk in t["fks"]:
+            tgt = fk["table"]
+            if tgt not in tables and tgt.endswith("_old") and tgt[:-4] in tables:
+                fk["table"], fk["alias_of"] = tgt[:-4], tgt
     # resolve implicit FK targets (to_column NULL means the parent's primary key)
     for t in tables.values():
         for fk in t["fks"]:
@@ -205,10 +250,10 @@ def read_catalog(conn, schema: str) -> dict[str, Any]:
         t = tables.get(tname)
         if t is None:
             continue
-        m = _PG_IDX.search(idef.strip())
-        cols_, plain = index_columns(m.group(1)) if m else ([], False)
+        m = parse_index_def(_PG_IDX, idef.strip())
+        cols_, plain = index_columns(m[0]) if m else ([], False)
         t["indexes"][iname] = {"unique": " UNIQUE INDEX " in idef.upper(), "cols": cols_, "plain": plain,
-                               "partial": bool(m and m.group(2)), "def": idef}
+                               "partial": bool(m and m[1]), "def": idef}
     cur.execute(
         "SELECT t.tgname, cl.relname FROM pg_trigger t JOIN pg_class cl ON cl.oid=t.tgrelid "
         "JOIN pg_namespace n ON n.oid=cl.relnamespace WHERE NOT t.tgisinternal AND n.nspname=%s", (schema,))
@@ -266,10 +311,8 @@ def compare(expected: dict[str, Any], actual: dict[str, Any]) -> list[dict[str, 
                 add("ERROR", "default_missing", obj, f"source default {ed!r} missing in PostgreSQL")
             elif ed is not None and ed != ad:
                 add("WARN", "default_differs", obj, f"source {ed!r} vs PostgreSQL {ad!r}")
-            fk_cols = {c for f in et["fks"] for c in f["from"]}
-            # A single-column PK that is also an FK to a parent (one row per school/student) takes its value
-            # from the parent; an identity would be wrong there.
-            if cname in pk_cols and len(et["pk"]) == 1 and ec["type"] == "INTEGER" and not auto and cname not in fk_cols:
+            fk_pk = any(cname in f["from"] for f in et["fks"])  # 1:1 child table: id is the parent's, never generated
+            if cname in pk_cols and len(et["pk"]) == 1 and ec["type"] == "INTEGER" and not auto and not fk_pk:
                 add("WARN", "pk_not_generated", obj,
                     "single INTEGER primary key has no identity/serial; inserts must supply ids")
         for cname in sorted(set(at["columns"]) - set(et["columns"])):
@@ -281,11 +324,7 @@ def compare(expected: dict[str, Any], actual: dict[str, Any]) -> list[dict[str, 
         if et["pk"] != at["pk"]:
             add("ERROR", "pk_mismatch", tname, f"source PK {et['pk']} vs PostgreSQL PK {at['pk']}")
 
-        # SQLite's ALTER TABLE ... RENAME leaves child FKs pointing at the renamed "<table>_old" table. That is a
-        # known SQLite artefact, not intended design: the FK belongs on the live table of the same base name.
-        def _live(table: str) -> str:
-            return table[:-4] if table.endswith("_old") and table[:-4] in etabs else table
-        efk = {(tuple(f["from"]), _live(f["table"]), tuple(f["to"])): f for f in et["fks"]}
+        efk = {(tuple(f["from"]), f["table"], tuple(f["to"])): f for f in et["fks"]}
         afk = {(tuple(f["from"]), f["table"], tuple(f["to"])): f for f in at["fks"]}
         for key, f in efk.items():
             if key not in afk:
@@ -325,7 +364,21 @@ def compare(expected: dict[str, Any], actual: dict[str, Any]) -> list[dict[str, 
                                                f"PostgreSQL has {len(at['uniques'])} UNIQUE constraint(s) "
                                                "(may be implemented as plain unique indexes)")
 
-    missing_trg = sorted(set(expected["triggers"]) - set(actual["triggers"]))
+    have = set(actual["triggers"])
+
+    def _ported(name: str) -> bool:
+        """Same name, or one of the two documented port conventions: '<name>_pg', and the SQLite
+        '<x>_sync_defaults' + '<x>_sync_touch' pair consolidated into '<x>_sync_timestamp'."""
+        if name in have or f"{name}_pg" in have:
+            return True
+        if REVIEWED_TRIGGER_ALIASES.get(name) in have:
+            return True
+        for suffix in ("_sync_defaults", "_sync_touch"):
+            if name.endswith(suffix) and name[: -len(suffix)] + "_sync_timestamp" in have:
+                return True
+        return False
+
+    missing_trg = sorted(n for n in expected["triggers"] if not _ported(n))
     if missing_trg:
         add("WARN", "trigger_names_missing", "triggers",
             f"{len(missing_trg)} of {len(expected['triggers'])} source trigger names have no same-named PostgreSQL "
