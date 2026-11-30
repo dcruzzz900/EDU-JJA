@@ -50,7 +50,7 @@ def apply_result_workflow_permissions(conn) -> None:
     if missing or wrong or set(actual) != set(_EXPECTED_COLUMNS):
         raise RuntimeError(f"result_workflow_permissions columns incompatible: missing={missing}, wrong={wrong}")
     rows = conn.execute(
-        "SELECT conname, contype FROM pg_constraint WHERE conrelid='result_workflow_permissions'::regclass"
+        "SELECT conname, contype FROM pg_constraint WHERE conrelid='result_workflow_permissions'::regclass AND contype <> 'n'"
     ).fetchall()
     constraints = {str(r["conname"]): str(r["contype"]) for r in rows}
     if constraints != _EXPECTED_CONSTRAINTS:

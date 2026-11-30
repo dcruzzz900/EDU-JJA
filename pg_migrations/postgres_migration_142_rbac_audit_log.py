@@ -7,6 +7,7 @@ This migration remains separate from SQLite startup.
 from __future__ import annotations
 
 from pg_migrations.postgres_migrations import PostgresMigration
+from pg_migrations.postgres_migration_support import IMMUTABLE_ROW_FUNCTION_SQL
 
 MIGRATION_VERSION = 142
 MIGRATION_NAME = "create_rbac_audit_log"
@@ -28,6 +29,7 @@ MIGRATION_STATEMENTS = (
         ip_address TEXT
     )""",
     "CREATE INDEX IF NOT EXISTS idx_rbac_audit_school ON rbac_audit_log (school_id, created_at)",
+    IMMUTABLE_ROW_FUNCTION_SQL,
     "DROP TRIGGER IF EXISTS trg_rbac_audit_log_no_delete ON rbac_audit_log",
     "CREATE TRIGGER trg_rbac_audit_log_no_delete BEFORE DELETE ON rbac_audit_log FOR EACH ROW EXECUTE FUNCTION app_reject_immutable_row('Audit history is append-only')",
     "DROP TRIGGER IF EXISTS trg_rbac_audit_log_no_update ON rbac_audit_log",
@@ -64,7 +66,7 @@ def apply_rbac_audit_log(conn) -> None:
         raise RuntimeError(f"rbac_audit_log columns incompatible: missing={missing}, wrong={wrong}")
 
     constraints = conn.execute(
-        "SELECT conname, contype FROM pg_constraint WHERE conrelid = 'rbac_audit_log'::regclass"
+        "SELECT conname, contype FROM pg_constraint WHERE conrelid = 'rbac_audit_log'::regclass AND contype <> 'n'"
     ).fetchall()
     actual_constraints = {str(r["conname"]): str(r["contype"]) for r in constraints}
     if actual_constraints != {"rbac_audit_log_pkey": "p"}:

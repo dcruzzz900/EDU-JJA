@@ -6,6 +6,7 @@ This migration does not alter SQLite startup, SQLite migrations, or offline sync
 from __future__ import annotations
 
 from pg_migrations.postgres_migrations import PostgresMigration
+from pg_migrations.postgres_migration_support import TABLE_CONSTRAINTS_SQL
 
 MIGRATION_VERSION = 159
 MIGRATION_NAME = "create_ui_preferences"
@@ -50,8 +51,7 @@ def apply_ui_preferences(conn) -> None:
         raise RuntimeError(f"ui_preferences columns incompatible: missing={missing}, wrong={wrong}")
 
     constraints = conn.execute(
-        "SELECT constraint_name, constraint_type FROM information_schema.table_constraints "
-        "WHERE table_schema=current_schema() AND table_name=?", ("ui_preferences",),
+        TABLE_CONSTRAINTS_SQL, ("ui_preferences",),
     ).fetchall()
     actual_constraints = {str(row["constraint_name"]): str(row["constraint_type"]).upper() for row in constraints}
     if actual_constraints != {"ui_preferences_pkey": "PRIMARY KEY"}:

@@ -18,7 +18,7 @@ MIGRATION_STATEMENTS = (
         term_id BIGINT NOT NULL,
         field_id BIGINT NOT NULL,
         value TEXT,
-        updated_at TIMESTAMP WITHOUT TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
         CONSTRAINT uq_result_custom_values_student_term_field
             UNIQUE (student_id, term_id, field_id)
     )""",
@@ -32,7 +32,7 @@ _EXPECTED_COLUMNS = {
     "term_id": ("bigint", True),
     "field_id": ("bigint", True),
     "value": ("text", False),
-    "updated_at": ("timestamp without time zone", False),
+    "updated_at": ("text", False),
 }
 
 

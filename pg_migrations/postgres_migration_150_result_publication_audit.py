@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pg_migrations.postgres_migrations import PostgresMigration
+from pg_migrations.postgres_migration_support import IMMUTABLE_ROW_FUNCTION_SQL
 
 MIGRATION_VERSION = 150
 MIGRATION_NAME = "create_result_publication_audit"
@@ -19,6 +20,7 @@ MIGRATION_STATEMENTS = (
         )
     )""",
     "CREATE INDEX IF NOT EXISTS idx_pub_audit_scope ON result_publication_audit (school_id, class_id, term_id, id)",
+    IMMUTABLE_ROW_FUNCTION_SQL,
     "DROP TRIGGER IF EXISTS trg_result_publication_audit_no_delete ON result_publication_audit",
     "CREATE TRIGGER trg_result_publication_audit_no_delete BEFORE DELETE ON result_publication_audit FOR EACH ROW EXECUTE FUNCTION app_reject_immutable_row('History is append-only')",
     "DROP TRIGGER IF EXISTS trg_result_publication_audit_no_update ON result_publication_audit",
@@ -52,7 +54,7 @@ def apply_result_publication_audit(conn) -> None:
     if missing or wrong or set(actual) != set(_EXPECTED_COLUMNS):
         raise RuntimeError(f"result_publication_audit columns incompatible: missing={missing}, wrong={wrong}")
     constraints = conn.execute(
-        "SELECT conname, contype FROM pg_constraint WHERE conrelid='result_publication_audit'::regclass"
+        "SELECT conname, contype FROM pg_constraint WHERE conrelid='result_publication_audit'::regclass AND contype <> 'n'"
     ).fetchall()
     if {str(r["conname"]): str(r["contype"]) for r in constraints} != {"result_publication_audit_pkey": "p"}:
         raise RuntimeError("result_publication_audit constraints incompatible")

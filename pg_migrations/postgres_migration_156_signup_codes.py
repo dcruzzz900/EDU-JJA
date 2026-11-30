@@ -7,6 +7,7 @@ SQLite startup and offline synchronization.
 from __future__ import annotations
 
 from pg_migrations.postgres_migrations import PostgresMigration
+from pg_migrations.postgres_migration_support import TABLE_CONSTRAINTS_SQL
 
 MIGRATION_VERSION = 156
 MIGRATION_NAME = "create_signup_codes"
@@ -72,8 +73,7 @@ def apply_signup_codes(conn) -> None:
         raise RuntimeError(f"signup_codes columns incompatible: missing={missing}, wrong={wrong}")
 
     constraint_rows = conn.execute(
-        "SELECT constraint_name, constraint_type FROM information_schema.table_constraints "
-        "WHERE table_schema=current_schema() AND table_name=?",
+        TABLE_CONSTRAINTS_SQL,
         ("signup_codes",),
     ).fetchall()
     constraints = {str(row["constraint_name"]): str(row["constraint_type"]).upper() for row in constraint_rows}

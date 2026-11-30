@@ -131,10 +131,10 @@ def apply_parent_accounts(conn) -> None:
         str(row["indexname"]): str(row["indexdef"]).lower().replace('"', "")
         for row in index_rows
     }
-    expected_indexes = {"parent_accounts_pkey", "parent_accounts_school_id_username_key"}
+    expected_indexes = {"parent_accounts_pkey", "uq_parent_accounts_school_username"}
     if set(indexes) != expected_indexes:
         raise RuntimeError(f"parent_accounts indexes incompatible: {sorted(indexes)}")
-    unique_index = indexes["parent_accounts_school_id_username_key"]
+    unique_index = indexes["uq_parent_accounts_school_username"]
     if "unique index" not in unique_index or "(school_id, username)" not in unique_index:
         raise RuntimeError("parent_accounts school/username unique index is incompatible")
 

@@ -6,6 +6,7 @@ This migration does not alter SQLite startup or offline synchronization.
 from __future__ import annotations
 
 from pg_migrations.postgres_migrations import PostgresMigration
+from pg_migrations.postgres_migration_support import TABLE_CONSTRAINTS_SQL
 
 MIGRATION_VERSION = 158
 MIGRATION_NAME = "create_school_fee_summary"
@@ -43,8 +44,7 @@ def apply_school_fee_summary(conn) -> None:
         raise RuntimeError(f"school_fee_summary columns incompatible: missing={missing}, wrong={wrong}")
 
     constraints = conn.execute(
-        "SELECT constraint_name, constraint_type FROM information_schema.table_constraints "
-        "WHERE table_schema=current_schema() AND table_name=?", ("school_fee_summary",),
+        TABLE_CONSTRAINTS_SQL, ("school_fee_summary",),
     ).fetchall()
     actual_constraints = {str(r["constraint_name"]): str(r["constraint_type"]).upper() for r in constraints}
     if actual_constraints != {"school_fee_summary_pkey": "PRIMARY KEY"}:

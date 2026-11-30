@@ -7,6 +7,7 @@ The source declares no triggers; this migration does not add any.
 from __future__ import annotations
 
 from pg_migrations.postgres_migrations import PostgresMigration
+from pg_migrations.postgres_migration_support import TABLE_CONSTRAINTS_SQL
 
 MIGRATION_VERSION = 131
 MIGRATION_NAME = "create_deferred_actions"
@@ -29,7 +30,7 @@ MIGRATION_STATEMENTS = (
         CONSTRAINT fk_deferred_actions_school
             FOREIGN KEY (school_id) REFERENCES schools(id)
     )""",
-    "CREATE INDEX IF NOT EXISTS idx_deferred_actions_school ON deferred_actions (school_id)",
+    "CREATE INDEX IF NOT EXISTS idx_deferred_actions_school ON deferred_actions (school_id, created_at)",
 )
 MIGRATION_SOURCE = ";\n\n".join(MIGRATION_STATEMENTS)
 
@@ -72,8 +73,7 @@ def apply_deferred_actions(conn) -> None:
         raise RuntimeError(f"deferred_actions columns incompatible: missing={missing}, wrong={wrong}")
 
     constraint_rows = conn.execute(
-        "SELECT constraint_name, constraint_type FROM information_schema.table_constraints "
-        "WHERE table_schema = current_schema() AND table_name = ?",
+        TABLE_CONSTRAINTS_SQL,
         ("deferred_actions",),
     ).fetchall()
     constraints = {str(r["constraint_name"]): str(r["constraint_type"]).upper() for r in constraint_rows}
@@ -119,7 +119,7 @@ def apply_deferred_actions(conn) -> None:
     }
     if set(indexes) != expected_indexes:
         raise RuntimeError(f"deferred_actions indexes incompatible: {sorted(indexes)}")
-    if "(school_id)" not in indexes["idx_deferred_actions_school"]:
+    if "(school_id, created_at)" not in indexes["idx_deferred_actions_school"]:
         raise RuntimeError("deferred_actions school lookup index is incompatible")
     if "unique index" not in indexes["uq_deferred_actions_client_uuid"] or "(client_uuid)" not in indexes["uq_deferred_actions_client_uuid"]:
         raise RuntimeError("deferred_actions client UUID unique index is incompatible")

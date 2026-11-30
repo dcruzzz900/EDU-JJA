@@ -14,12 +14,12 @@ MIGRATION_STATEMENTS=(
  requested_by BIGINT, approved_by BIGINT, approved_at TEXT, reason TEXT,
  created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP
 )""",
-"CREATE INDEX IF NOT EXISTS idx_role_assignments_user ON role_assignments(user_id)",
-"CREATE INDEX IF NOT EXISTS idx_role_assignments_school ON role_assignments(school_id)",
+"CREATE INDEX IF NOT EXISTS idx_role_assignments_user ON role_assignments(user_id, status)",
+"CREATE INDEX IF NOT EXISTS idx_role_assignments_school ON role_assignments(school_id, status)",
 "CREATE INDEX IF NOT EXISTS idx_role_assignments_tenant ON role_assignments(tenant_id)",
-"CREATE INDEX IF NOT EXISTS idx_role_scope_class ON role_assignments(class_id)",
-"CREATE INDEX IF NOT EXISTS idx_role_scope_subject ON role_assignments(subject_id)",
-"CREATE INDEX IF NOT EXISTS idx_role_scope_department ON role_assignments(department)",)
+"CREATE INDEX IF NOT EXISTS idx_role_scope_class ON role_assignments(school_id, class_id, class_arm)",
+"CREATE INDEX IF NOT EXISTS idx_role_scope_subject ON role_assignments(school_id, subject_id)",
+"CREATE INDEX IF NOT EXISTS idx_role_scope_department ON role_assignments(school_id, department)",)
 MIGRATION_SOURCE=";\n\n".join(MIGRATION_STATEMENTS)
 _EXPECTED={"id":("bigint",True),"user_id":("bigint",True),"school_id":("bigint",True),"tenant_id":("text",False),"school_level":("text",True),"role":("text",True),"department":("text",False),"class_id":("bigint",False),"class_arm":("text",False),"subject_id":("bigint",False),"status":("text",True),"is_temporary":("integer",True),"start_date":("text",False),"end_date":("text",False),"requested_by":("bigint",False),"approved_by":("bigint",False),"approved_at":("text",False),"reason":("text",False),"created_at":("text",False),"updated_at":("text",False)}
 _EXPECTED_INDEXES={"role_assignments_pkey","idx_role_assignments_user","idx_role_assignments_school","idx_role_assignments_tenant","idx_role_scope_class","idx_role_scope_subject","idx_role_scope_department"}
@@ -32,6 +32,6 @@ def apply_role_assignments(conn):
  rows=conn.execute("SELECT indexname,indexdef FROM pg_indexes WHERE schemaname=current_schema() AND tablename=?",("role_assignments",)).fetchall()
  indexes={str(r["indexname"]):str(r["indexdef"]).lower().replace('"','') for r in rows}
  if set(indexes)!=_EXPECTED_INDEXES: raise RuntimeError(f"role_assignments indexes incompatible: {sorted(indexes)}")
- for name,col in [("idx_role_assignments_user","user_id"),("idx_role_assignments_school","school_id"),("idx_role_assignments_tenant","tenant_id"),("idx_role_scope_class","class_id"),("idx_role_scope_subject","subject_id"),("idx_role_scope_department","department")]:
+ for name,col in [("idx_role_assignments_user","user_id, status"),("idx_role_assignments_school","school_id, status"),("idx_role_assignments_tenant","tenant_id"),("idx_role_scope_class","school_id, class_id, class_arm"),("idx_role_scope_subject","school_id, subject_id"),("idx_role_scope_department","school_id, department")]:
   if f"({col})" not in indexes[name]: raise RuntimeError(f"role_assignments index {name} incompatible")
 def migration(): return PostgresMigration(version=MIGRATION_VERSION,name=MIGRATION_NAME,apply=apply_role_assignments,source=MIGRATION_SOURCE)

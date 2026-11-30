@@ -6,6 +6,7 @@ without changing SQLite startup, consent handling, or offline sync.
 from __future__ import annotations
 
 from pg_migrations.postgres_migrations import PostgresMigration
+from pg_migrations.postgres_migration_support import TABLE_CONSTRAINTS_SQL
 
 MIGRATION_VERSION = 162
 MIGRATION_NAME = "create_school_ai_settings"
@@ -24,7 +25,7 @@ MIGRATION_STATEMENTS = (
         retention_days BIGINT NOT NULL DEFAULT 365,
         privacy_notice_version TEXT NOT NULL DEFAULT '1.0',
         updated_by BIGINT,
-        updated_at TIMESTAMP WITHOUT TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
         tenant_id TEXT
     )""",
 )
@@ -43,7 +44,7 @@ _EXPECTED_COLUMNS = {
     "retention_days": ("bigint", True),
     "privacy_notice_version": ("text", True),
     "updated_by": ("bigint", False),
-    "updated_at": ("timestamp without time zone", False),
+    "updated_at": ("text", False),
     "tenant_id": ("text", False),
 }
 
@@ -68,8 +69,7 @@ def apply_school_ai_settings(conn) -> None:
         raise RuntimeError(f"school_ai_settings columns incompatible: missing={missing}, wrong={wrong}")
 
     constraints = conn.execute(
-        "SELECT constraint_name, constraint_type FROM information_schema.table_constraints "
-        "WHERE table_schema=current_schema() AND table_name=?", ("school_ai_settings",),
+        TABLE_CONSTRAINTS_SQL, ("school_ai_settings",),
     ).fetchall()
     actual_constraints = {str(row["constraint_name"]): str(row["constraint_type"]).upper() for row in constraints}
     if actual_constraints != {"school_ai_settings_pkey": "PRIMARY KEY"}:

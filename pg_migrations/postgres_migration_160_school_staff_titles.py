@@ -6,6 +6,7 @@ This migration does not alter SQLite startup or offline synchronization.
 from __future__ import annotations
 
 from pg_migrations.postgres_migrations import PostgresMigration
+from pg_migrations.postgres_migration_support import TABLE_CONSTRAINTS_SQL
 
 MIGRATION_VERSION = 160
 MIGRATION_NAME = "create_school_staff_titles"
@@ -50,8 +51,7 @@ def apply_school_staff_titles(conn) -> None:
         raise RuntimeError(f"school_staff_titles columns incompatible: missing={missing}, wrong={wrong}")
 
     constraints = conn.execute(
-        "SELECT constraint_name, constraint_type FROM information_schema.table_constraints "
-        "WHERE table_schema=current_schema() AND table_name=?",
+        TABLE_CONSTRAINTS_SQL,
         ("school_staff_titles",),
     ).fetchall()
     actual_constraints = {str(row["constraint_name"]): str(row["constraint_type"]).upper() for row in constraints}

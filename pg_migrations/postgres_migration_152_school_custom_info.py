@@ -14,8 +14,8 @@ MIGRATION_STATEMENTS = (
         value TEXT,
         sort_order BIGINT NOT NULL DEFAULT 0,
         created_by TEXT,
-        created_at TIMESTAMP WITHOUT TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-        updated_at TIMESTAMP WITHOUT TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
         show_on_result BIGINT NOT NULL DEFAULT 0
     )""",
     """CREATE UNIQUE INDEX IF NOT EXISTS ux_school_custom_info_label
@@ -28,8 +28,8 @@ _EXPECTED_COLUMNS = {
     "tenant_id": ("text", False), "label": ("text", True),
     "value": ("text", False), "sort_order": ("bigint", True),
     "created_by": ("text", False),
-    "created_at": ("timestamp without time zone", False),
-    "updated_at": ("timestamp without time zone", False),
+    "created_at": ("text", False),
+    "updated_at": ("text", False),
     "show_on_result": ("bigint", True),
 }
 

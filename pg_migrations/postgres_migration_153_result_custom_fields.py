@@ -20,7 +20,7 @@ MIGRATION_STATEMENTS = (
         sort_order BIGINT NOT NULL DEFAULT 0,
         is_active BIGINT NOT NULL DEFAULT 1,
         show_on_sheet BIGINT NOT NULL DEFAULT 1,
-        created_at TIMESTAMP WITHOUT TIME ZONE DEFAULT CURRENT_TIMESTAMP
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
     )""",
     """CREATE UNIQUE INDEX IF NOT EXISTS ux_result_custom_fields_label
        ON result_custom_fields (school_id, LOWER(label))""",
@@ -37,7 +37,7 @@ _EXPECTED_COLUMNS = {
     "sort_order": ("bigint", True),
     "is_active": ("bigint", True),
     "show_on_sheet": ("bigint", True),
-    "created_at": ("timestamp without time zone", False),
+    "created_at": ("text", False),
 }
 
 

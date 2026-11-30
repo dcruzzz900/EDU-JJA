@@ -16,7 +16,7 @@ MIGRATION_STATEMENTS = (
         reviewed_by BIGINT, reviewed_at TEXT,
         approved_by BIGINT, approved_at TEXT,
         published_by BIGINT, published_at TEXT,
-        last_reason TEXT, updated_by BIGINT, updated_at TEXT,
+        last_reason TEXT, updated_by BIGINT, updated_at TEXT, sheet_snapshot TEXT,
         UNIQUE (school_id, class_id, term_id)
     )""",
 )
@@ -30,7 +30,7 @@ _EXPECTED_COLUMNS = {
     "approved_by": ("bigint", False), "approved_at": ("text", False),
     "published_by": ("bigint", False), "published_at": ("text", False),
     "last_reason": ("text", False), "updated_by": ("bigint", False),
-    "updated_at": ("text", False),
+    "updated_at": ("text", False), "sheet_snapshot": ("text", False),
 }
 _EXPECTED_CONSTRAINTS = {
     "result_publication_pkey": "p",
@@ -58,7 +58,7 @@ def apply_result_publication(conn) -> None:
     if missing or wrong or set(actual) != set(_EXPECTED_COLUMNS):
         raise RuntimeError(f"result_publication columns incompatible: missing={missing}, wrong={wrong}")
     rows = conn.execute(
-        "SELECT conname, contype FROM pg_constraint WHERE conrelid='result_publication'::regclass"
+        "SELECT conname, contype FROM pg_constraint WHERE conrelid='result_publication'::regclass AND contype <> 'n'"
     ).fetchall()
     constraints = {str(r["conname"]): str(r["contype"]) for r in rows}
     if constraints != _EXPECTED_CONSTRAINTS:

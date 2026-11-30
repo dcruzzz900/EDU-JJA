@@ -7,6 +7,7 @@ remains separate from SQLite startup and the existing offline-sync path.
 from __future__ import annotations
 
 from pg_migrations.postgres_migrations import PostgresMigration
+from pg_migrations.postgres_migration_support import TABLE_CONSTRAINTS_SQL
 
 MIGRATION_VERSION = 132
 MIGRATION_NAME = "create_device_credentials"
@@ -110,8 +111,7 @@ def apply_device_credentials(conn) -> None:
         raise RuntimeError(f"device_credentials foreign keys incompatible: {sorted(actual_fks)}")
 
     constraint_rows = conn.execute(
-        "SELECT constraint_name, constraint_type FROM information_schema.table_constraints "
-        "WHERE table_schema = current_schema() AND table_name = ?", ("device_credentials",),
+        TABLE_CONSTRAINTS_SQL, ("device_credentials",),
     ).fetchall()
     constraints = {str(r["constraint_name"]): str(r["constraint_type"]).upper() for r in constraint_rows}
     expected_constraints = {

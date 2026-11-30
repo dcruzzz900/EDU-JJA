@@ -72,7 +72,7 @@ def apply_password_reset_tokens(conn) -> None:
 
     constraint_rows = conn.execute(
         "SELECT conname, contype, pg_get_constraintdef(oid) AS definition "
-        "FROM pg_constraint WHERE conrelid = 'password_reset_tokens'::regclass"
+        "FROM pg_constraint WHERE conrelid = 'password_reset_tokens'::regclass AND contype <> 'n'"
     ).fetchall()
     constraints = {str(row["conname"]): (str(row["contype"]), str(row["definition"]).lower()) for row in constraint_rows}
     expected_constraints = {

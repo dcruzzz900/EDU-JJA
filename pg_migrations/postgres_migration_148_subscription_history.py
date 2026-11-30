@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pg_migrations.postgres_migrations import PostgresMigration
+from pg_migrations.postgres_migration_support import IMMUTABLE_ROW_FUNCTION_SQL
 
 MIGRATION_VERSION = 148
 MIGRATION_NAME = "create_subscription_history"
@@ -15,6 +16,7 @@ MIGRATION_STATEMENTS = (
         actor_id BIGINT, actor_name TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP
     )""",
     "CREATE INDEX IF NOT EXISTS idx_subscription_history_school ON subscription_history (school_id, id)",
+    IMMUTABLE_ROW_FUNCTION_SQL,
     "DROP TRIGGER IF EXISTS trg_subscription_history_no_update ON subscription_history",
     "CREATE TRIGGER trg_subscription_history_no_update BEFORE UPDATE ON subscription_history FOR EACH ROW EXECUTE FUNCTION app_reject_immutable_row('Subscription history is append-only')",
     "DROP TRIGGER IF EXISTS trg_subscription_history_no_delete ON subscription_history",
@@ -47,7 +49,7 @@ def apply_subscription_history(conn) -> None:
              for name, expected in _EXPECTED_COLUMNS.items() if name in actual and actual[name] != expected}
     if missing or wrong or set(actual) != set(_EXPECTED_COLUMNS):
         raise RuntimeError(f"subscription_history columns incompatible: missing={missing}, wrong={wrong}")
-    constraints = conn.execute("SELECT conname, contype FROM pg_constraint WHERE conrelid='subscription_history'::regclass").fetchall()
+    constraints = conn.execute("SELECT conname, contype FROM pg_constraint WHERE conrelid='subscription_history'::regclass AND contype <> 'n'").fetchall()
     if {str(r["conname"]): str(r["contype"]) for r in constraints} != {"subscription_history_pkey": "p"}:
         raise RuntimeError("subscription_history constraints incompatible")
     rows = conn.execute("SELECT indexname FROM pg_indexes WHERE schemaname=current_schema() AND tablename=?", ("subscription_history",)).fetchall()

@@ -6,6 +6,7 @@ keys or changing the existing SQLite/offline-sync startup path.
 from __future__ import annotations
 
 from pg_migrations.postgres_migrations import PostgresMigration
+from pg_migrations.postgres_migration_support import TABLE_CONSTRAINTS_SQL
 
 MIGRATION_VERSION = 133
 MIGRATION_NAME = "create_offline_sync_tokens"
@@ -59,9 +60,7 @@ def apply_offline_sync_tokens(conn) -> None:
         )
 
     constraint_rows = conn.execute(
-        "SELECT constraint_name, constraint_type "
-        "FROM information_schema.table_constraints "
-        "WHERE table_schema = current_schema() AND table_name = ?",
+        TABLE_CONSTRAINTS_SQL,
         ("offline_sync_tokens",),
     ).fetchall()
     constraints = {

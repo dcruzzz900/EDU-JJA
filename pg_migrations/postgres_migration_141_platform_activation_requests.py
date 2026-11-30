@@ -74,7 +74,7 @@ def apply_platform_activation_requests(conn) -> None:
 
     constraint_rows = conn.execute(
         "SELECT conname, contype, pg_get_constraintdef(oid) AS definition "
-        "FROM pg_constraint WHERE conrelid = 'platform_activation_requests'::regclass"
+        "FROM pg_constraint WHERE conrelid = 'platform_activation_requests'::regclass AND contype <> 'n'"
     ).fetchall()
     constraints = {
         str(row["conname"]): (str(row["contype"]), str(row["definition"]).lower())
