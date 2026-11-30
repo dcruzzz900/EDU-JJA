@@ -37,7 +37,7 @@ class FakeConnection:
         self.indexes = indexes if indexes is not None else [
             {"indexname": "deferred_actions_pkey", "indexdef": "CREATE UNIQUE INDEX deferred_actions_pkey ON public.deferred_actions USING btree (id)"},
             {"indexname": "uq_deferred_actions_client_uuid", "indexdef": "CREATE UNIQUE INDEX uq_deferred_actions_client_uuid ON public.deferred_actions USING btree (client_uuid)"},
-            {"indexname": "idx_deferred_actions_school", "indexdef": "CREATE INDEX idx_deferred_actions_school ON public.deferred_actions USING btree (school_id)"},
+            {"indexname": "idx_deferred_actions_school", "indexdef": "CREATE INDEX idx_deferred_actions_school ON public.deferred_actions USING btree (school_id, created_at)"},
         ]
         self.triggers = triggers if triggers is not None else []
         self.calls = []
@@ -66,7 +66,7 @@ def test_ddl_preserves_source_columns_relationship_and_indexes():
         "school_id integer not null", "user_id bigint", "client_uuid text not null",
         "status text not null default 'pending'", "created_at text default current_timestamp",
         "unique (client_uuid)", "foreign key (school_id) references schools(id)",
-        "on deferred_actions (school_id)",
+        "on deferred_actions (school_id, created_at)",
     ):
         assert fragment in sql
 

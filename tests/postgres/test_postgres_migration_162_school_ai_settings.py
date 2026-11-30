@@ -34,7 +34,7 @@ def test_effective_sqlite_schema_shape_is_preserved():
         "result_assistant BIGINT NOT NULL DEFAULT 0",
         "retention_days BIGINT NOT NULL DEFAULT 365",
         "privacy_notice_version TEXT NOT NULL DEFAULT '1.0'",
-        "updated_by BIGINT", "updated_at TIMESTAMP WITHOUT TIME ZONE DEFAULT CURRENT_TIMESTAMP",
+        "updated_by BIGINT", "updated_at TEXT DEFAULT CURRENT_TIMESTAMP",
         "tenant_id TEXT",
     ):
         assert fragment in sql

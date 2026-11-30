@@ -14,7 +14,7 @@ def test_migration_identity_and_registry():
 
 
 def test_source_schema_matches_sqlite_definition():
-    assert len(_EXPECTED_COLUMNS) == 17
+    assert len(_EXPECTED_COLUMNS) == 18
     sql = MIGRATION_STATEMENTS[0]
     for column in ("school_id", "tenant_id", "class_id", "term_id", "submitted_by", "reviewed_by",
                    "approved_by", "published_by", "last_reason", "updated_by", "updated_at"):

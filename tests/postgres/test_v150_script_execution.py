@@ -273,9 +273,10 @@ def test_runner_executes_every_script_whole_in_an_isolated_schema(monkeypatch, t
     order = [s for s in raw.log if s.startswith(("CREATE SCHEMA", "SET search_path"))]
     assert order == [f'CREATE SCHEMA "{SCHEMA}"', f'SET search_path TO "{SCHEMA}"']
     texts = [t for t, p in raw.scripts]
-    assert len(texts) == 1 + len(live.DEFAULT_SQL_FILES)
+    assert len(texts) == 2 + len(live.DEFAULT_SQL_FILES)
     assert texts[0] == (PG_DIR / "postgres_schema_base.sql").read_text(encoding="utf-8")
-    assert texts[1:] == [(PG_DIR / n).read_text(encoding="utf-8") for n in live.DEFAULT_SQL_FILES]
+    assert texts[1] == (PG_DIR / live.BASE_ADDITIONS_FILE).read_text(encoding="utf-8")   # baseline columns/indexes come before migrations
+    assert texts[2:] == [(PG_DIR / n).read_text(encoding="utf-8") for n in live.DEFAULT_SQL_FILES]
     assert all(p is None for _t, p in raw.scripts)
     stages = {s["stage"]: s for s in report["stages"]}
     assert stages["base"]["ok"] and stages["public_untouched"]["ok"]

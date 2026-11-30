@@ -18,7 +18,7 @@ def test_effective_sqlite_schema_shape_and_uniqueness_are_preserved():
     sql = MIGRATION_STATEMENTS[0]
     for column in ("school_id", "student_id", "term_id", "field_id", "value", "updated_at"):
         assert column in sql
-    assert "updated_at TIMESTAMP WITHOUT TIME ZONE DEFAULT CURRENT_TIMESTAMP" in sql
+    assert "updated_at TEXT DEFAULT CURRENT_TIMESTAMP" in sql
     assert "UNIQUE (student_id, term_id, field_id)" in sql
     assert "FOREIGN KEY" not in sql
     assert "CREATE TRIGGER" not in sql.upper()

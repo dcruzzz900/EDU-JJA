@@ -18,14 +18,14 @@ class FakeConnection:
         self.columns = columns or [
             {"column_name": n, "data_type": t} for n, t in {
                 "id":"bigint", "title":"text", "message":"text",
-                "school_id":"bigint", "read_at":"text", "created_at":"text"}.items()]
+                "school_id":"integer", "read_at":"text", "created_at":"text"}.items()]
         self.school, self.fk, self.index = school, fk, index or {
             "indexdef":"CREATE INDEX idx_platform_notifications_created ON public.platform_notifications USING btree (created_at DESC)"}
         self.calls=[]
     def execute(self, sql, params=()):
         self.calls.append((sql, params))
         if "table_name = ? AND column_name = ?" in sql:
-            return Result([{"column_name":"id", "data_type":"bigint"}] if self.school else [])
+            return Result([{"column_name":"id", "data_type":"integer"}] if self.school else [])
         if "information_schema.columns" in sql:
             return Result(self.columns)
         if "information_schema.table_constraints" in sql:
@@ -52,7 +52,7 @@ def test_creates_table_with_school_fk_and_desc_index():
 
 
 def test_requires_compatible_schools_primary_key_type():
-    with pytest.raises(RuntimeError, match="requires schools.id BIGINT"):
+    with pytest.raises(RuntimeError, match="requires schools.id INTEGER"):
         apply_platform_notifications(FakeConnection(school=False))
 
 

@@ -32,7 +32,7 @@ class FakeConnection:
         ]
         self.indexes = indexes if indexes is not None else [
             {"indexname": "role_assignment_audit_pkey", "indexdef": "CREATE UNIQUE INDEX role_assignment_audit_pkey ON public.role_assignment_audit USING btree (id)"},
-            {"indexname": "idx_role_assignment_audit_school", "indexdef": "CREATE INDEX idx_role_assignment_audit_school ON public.role_assignment_audit USING btree (school_id)"},
+            {"indexname": "idx_role_assignment_audit_school", "indexdef": "CREATE INDEX idx_role_assignment_audit_school ON public.role_assignment_audit USING btree (school_id, created_at)"},
         ]
         self.triggers = triggers if triggers is not None else [
             {"trigger_name": "trg_role_assignment_audit_no_update"},

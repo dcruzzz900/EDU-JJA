@@ -32,7 +32,7 @@ class FakeConnection:
         ]
         self.indexes = indexes if indexes is not None else [
             {"indexname": "parent_accounts_pkey", "indexdef": "CREATE UNIQUE INDEX parent_accounts_pkey ON public.parent_accounts USING btree (id)"},
-            {"indexname": "parent_accounts_school_id_username_key", "indexdef": "CREATE UNIQUE INDEX parent_accounts_school_id_username_key ON public.parent_accounts USING btree (school_id, username)"},
+            {"indexname": "uq_parent_accounts_school_username", "indexdef": "CREATE UNIQUE INDEX uq_parent_accounts_school_username ON public.parent_accounts USING btree (school_id, username)"},
         ]
         self.triggers = triggers if triggers is not None else [
             {"trigger_name": "trg_parent_accounts_tenant_stamp_pg"}
