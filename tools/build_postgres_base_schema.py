@@ -32,6 +32,12 @@ def build_postgres_baseline(source_sql: str) -> str:
     if identities == 0:
         raise ValueError("No AUTOINCREMENT primary keys found; source may not be schema.sql")
 
+    # SQLite REAL is an 8-byte IEEE float; PostgreSQL REAL is only 4 bytes (~6 digits),
+    # which would silently round scores, grading maxima and fee amounts. Later
+    # migrations (113, 115, 117, ...) already map REAL -> DOUBLE PRECISION; do the
+    # same for the baseline so every table uses one rule.
+    translated = re.sub(r"\bREAL\b", "DOUBLE PRECISION", translated)
+
     forbidden = {
         "AUTOINCREMENT": r"\bAUTOINCREMENT\b",
         "SQLite PRAGMA": r"\bPRAGMA\b",

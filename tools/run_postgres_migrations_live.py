@@ -2,7 +2,8 @@
 """Live PostgreSQL run of the reviewed migration series on a SCRATCH schema.
 
 What it does (all inside one brand-new schema, so nothing existing is touched):
-  1. base      apply postgres_schema_base.sql (24 baseline tables)
+  1. base      apply postgres_schema_base.sql (24 baseline tables), then postgres_schema_base_additions.sql
+               (columns/indexes the SQLite migrations later added to those tables)
   2. migrate   run migrations 100-187 through the real runner (pg_migrations/postgres_migrations.py)
   3. rerun     run the runner again; it must apply nothing (checksum/idempotency path)
   4. reapply   call every migration's apply() a second time; each must be idempotent
@@ -46,6 +47,7 @@ from pg_migrations.postgres_migrations import PostgresMigration, run_postgres_mi
 
 SYNC_FIRST_VERSION = 184
 # Order follows the dependencies: defaults/uniqueness first, then triggers.
+BASE_ADDITIONS_FILE = "postgres_schema_base_additions.sql"
 DEFAULT_SQL_FILES = (
     "postgres_timestamp_defaults.sql",
     "postgres_uniqueness.sql",
@@ -232,7 +234,7 @@ def dry_run(sql_files: list[str]) -> int:
     gaps = sorted(set(range(versions[0], versions[-1] + 1)) - set(versions))
     print(f"version gaps: {gaps or 'none'}   duplicate versions: {len(versions) != len(set(versions))}")
     print(f"every migration has a checksum: {all(len(m.checksum) == 64 for m in migs)}")
-    for name in ("postgres_schema_base.sql", *sql_files):
+    for name in ("postgres_schema_base.sql", BASE_ADDITIONS_FILE, *sql_files):
         p = PG_DIR / name
         print(f"{'ok ' if p.exists() else 'MISSING'} {name}" + (f" ({p.stat().st_size} bytes)" if p.exists() else ""))
     try:
@@ -315,6 +317,11 @@ def main(argv: list[str] | None = None) -> int:
 
         t0 = time.time()
         base = run_script_file(raw, ROOT / "database" / "postgres" / "postgres_schema_base.sql", args.schema)
+        if base["ok"]:
+            additions = run_script_file(raw, PG_DIR / BASE_ADDITIONS_FILE, args.schema)
+            base["additions"] = additions
+            if not additions["ok"]:
+                base["ok"], base["error"] = False, f"{BASE_ADDITIONS_FILE}: {additions.get('error')}"
         rep.stage("base", base["ok"], time.time() - t0, result=base,
                   headline="" if base["ok"] else "baseline schema failed; later stages are meaningless")
         if not base["ok"]:
