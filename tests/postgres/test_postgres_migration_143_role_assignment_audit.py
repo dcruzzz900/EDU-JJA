@@ -52,7 +52,7 @@ class FakeConnection:
 def test_registry_and_metadata():
     assert MIGRATION_VERSION == 143
     assert MIGRATION_NAME == "create_role_assignment_audit"
-    assert [item.version for item in POSTGRES_MIGRATIONS] == list(range(100, 190))
+    assert [item.version for item in POSTGRES_MIGRATIONS] == list(range(100, 188))
     assert next(item for item in POSTGRES_MIGRATIONS if item.version == 143).name == MIGRATION_NAME
     assert migration().version == 143
     assert "action TEXT NOT NULL" in MIGRATION_SOURCE

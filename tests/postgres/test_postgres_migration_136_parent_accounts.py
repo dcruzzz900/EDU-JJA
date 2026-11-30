@@ -45,7 +45,7 @@ class FakeConnection:
         if "information_schema.columns" in sql and "schools" in params:
             return Result([{"column_name": "id", "data_type": self.school_id_type}])
         if "information_schema.columns" in sql: return Result(self.columns)
-        if "information_schema.table_constraints" in sql or "FROM pg_constraint c" in sql: return Result(self.fks)
+        if "information_schema.table_constraints" in sql: return Result(self.fks)
         if "FROM pg_indexes" in sql: return Result(self.indexes)
         if "information_schema.triggers" in sql: return Result(self.triggers)
         return Result([])
@@ -54,7 +54,7 @@ class FakeConnection:
 def test_registry_and_migration_identity():
     assert MIGRATION_VERSION == 136
     assert MIGRATION_NAME == "create_parent_accounts"
-    assert [m.version for m in POSTGRES_MIGRATIONS] == list(range(100, 190))
+    assert [m.version for m in POSTGRES_MIGRATIONS] == list(range(100, 188))
     assert next(m for m in POSTGRES_MIGRATIONS if m.version == 136).name == MIGRATION_NAME
     assert migration().version == 136
 

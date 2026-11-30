@@ -10,8 +10,8 @@ def test_migration_identity_and_objects():
     assert MIGRATION_VERSION == 148
     assert "CREATE TABLE IF NOT EXISTS subscription_history" in MIGRATION_STATEMENTS[0]
     assert "idx_subscription_history_school" in MIGRATION_STATEMENTS[1]
-    assert len(MIGRATION_STATEMENTS) == 7
     assert "CREATE OR REPLACE FUNCTION app_reject_immutable_row()" in MIGRATION_STATEMENTS[2]
+    assert len(MIGRATION_STATEMENTS) == 7
 
 
 def test_source_schema_matches_sqlite_definition():

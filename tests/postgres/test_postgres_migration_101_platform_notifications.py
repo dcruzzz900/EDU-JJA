@@ -28,7 +28,7 @@ class FakeConnection:
             return Result([{"column_name":"id", "data_type":"integer"}] if self.school else [])
         if "information_schema.columns" in sql:
             return Result(self.columns)
-        if "information_schema.table_constraints" in sql or "FROM pg_constraint c" in sql:
+        if "information_schema.table_constraints" in sql:
             return Result([{"foreign_table_name":"schools", "foreign_column_name":"id"}] if self.fk else [])
         if "FROM pg_indexes" in sql:
             return Result([self.index] if self.index else [])
@@ -39,7 +39,7 @@ def test_migration_metadata_and_registry():
     item=migration()
     assert (item.version,item.name,item.source)==(101,MIGRATION_NAME,MIGRATION_SOURCE)
     assert MIGRATION_VERSION==101 and MIGRATION_NAME=="create_platform_notifications"
-    assert [m.version for m in POSTGRES_MIGRATIONS]==list(range(100, 190))
+    assert [m.version for m in POSTGRES_MIGRATIONS]==list(range(100, 188))
 
 
 def test_creates_table_with_school_fk_and_desc_index():
