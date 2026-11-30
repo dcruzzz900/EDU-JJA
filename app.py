@@ -6335,7 +6335,7 @@ def timetable_setup():
                 mode=request.form.get("mode","skip")
                 tmpl=conn.execute("SELECT id FROM schedule_templates WHERE school_id=? AND tenant_id=? ORDER BY is_default DESC,id LIMIT 1",(sid,tid)).fetchone()
                 if not tmpl:
-                    conn.execute("INSERT INTO schedule_templates(tenant_id,school_id,name,is_default,status) VALUES(?,?,?,?,?)",(tid,sid,"Standard School Schedule",1,"active")); tmpl=conn.execute("SELECT last_insert_rowid() id").fetchone()
+                    tmpl={"id":insert_execute(conn,"INSERT INTO schedule_templates(tenant_id,school_id,name,is_default,status) VALUES(?,?,?,?,?)",(tid,sid,"Standard School Schedule",1,"active")).lastrowid}
                 applied,skipped=[],[]
                 for d in days:
                     existing=conn.execute("SELECT id FROM schedule_slots WHERE day_id=? AND school_id=? AND is_active=1",(d["id"],sid)).fetchall()
@@ -6364,7 +6364,7 @@ def timetable_setup():
                 if overlap: raise ValueError("Schedule slots on the same day cannot overlap.")
                 tmpl=conn.execute("SELECT id FROM schedule_templates WHERE school_id=? AND tenant_id=? ORDER BY is_default DESC,id LIMIT 1",(sid,tid)).fetchone()
                 if not tmpl:
-                    conn.execute("INSERT INTO schedule_templates(tenant_id,school_id,name,is_default,status) VALUES(?,?,?,?,?)",(tid,sid,"Standard School Schedule",1,"active")); tmpl=conn.execute("SELECT last_insert_rowid() id").fetchone()
+                    tmpl={"id":insert_execute(conn,"INSERT INTO schedule_templates(tenant_id,school_id,name,is_default,status) VALUES(?,?,?,?,?)",(tid,sid,"Standard School Schedule",1,"active")).lastrowid}
                 sh,sm=map(int,st.split(":")); eh,em=map(int,et.split(":")); duration=(eh*60+em)-(sh*60+sm)
                 maxno=conn.execute("SELECT COALESCE(MAX(slot_number),0) n FROM schedule_slots WHERE day_id=?",(day_id,)).fetchone()["n"]
                 conn.execute("INSERT INTO schedule_slots(tenant_id,school_id,academic_session_id,term_id,day_id,schedule_template_id,slot_number,slot_name,slot_type,start_time,end_time,duration_minutes,is_active,is_fixed,allows_timetable_entry) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)",(tid,sid,session_id,term_id,day_id,tmpl["id"],maxno+1,name,typ,st,et,duration,0 if typ=="TEACHING" else 1,1 if typ=="TEACHING" else 0))
@@ -6410,9 +6410,8 @@ def timetable_generate():
         session_id=session_row["session_id"] if session_row else None; term_id=session_row["term_id"] if session_row else None
         tt_type=conn.execute("SELECT id FROM timetable_types_v2 WHERE school_id=? AND tenant_id=? AND type_code='REGULAR' LIMIT 1",(sid,tid)).fetchone()
         if not tt_type:
-            conn.execute("INSERT INTO timetable_types_v2(tenant_id,school_id,name,type_code,description) VALUES(?,?,?,?,?)",(tid,sid,'Regular Academic Timetable','REGULAR','Standard academic timetable')); tt_type=conn.execute("SELECT last_insert_rowid() id").fetchone()
-        conn.execute("INSERT INTO timetable_versions_v2(tenant_id,school_id,academic_session_id,term_id,timetable_type_id,version_number,status,validation_status,is_current,created_by) VALUES(?,?,?,?,?,?,?,?,?,?)",(tid,sid,session_id,term_id,tt_type["id"],current+1,"DRAFT","PENDING",1,session.get("user_id")))
-        vid=conn.execute("SELECT last_insert_rowid() id").fetchone()["id"]
+            tt_type={"id":insert_execute(conn,"INSERT INTO timetable_types_v2(tenant_id,school_id,name,type_code,description) VALUES(?,?,?,?,?)",(tid,sid,'Regular Academic Timetable','REGULAR','Standard academic timetable')).lastrowid}
+        vid=insert_execute(conn,"INSERT INTO timetable_versions_v2(tenant_id,school_id,academic_session_id,term_id,timetable_type_id,version_number,status,validation_status,is_current,created_by) VALUES(?,?,?,?,?,?,?,?,?,?)",(tid,sid,session_id,term_id,tt_type["id"],current+1,"DRAFT","PENDING",1,session.get("user_id"))).lastrowid
         created=_tt_generate_greedy(conn,vid); errors,warnings=_tt_validate(conn,vid)
         conn.execute("UPDATE timetable_versions_v2 SET status='VALIDATED' WHERE id=? AND validation_status='PASSED'",(vid,)); conn.commit(); conn.close(); flash(f"Generated draft version {current+1} with {created} lesson(s)." + (f" {len(errors)} blocking issue(s) remain." if errors else " Validation passed."),"success" if not errors else "error"); return redirect(url_for("timetable_version",version_id=vid))
     req_count=conn.execute("SELECT COUNT(*) n FROM class_subject_requirements_v2 WHERE school_id=? AND tenant_id=? AND status='active'",(sid,tid)).fetchone()["n"]; slot_count=conn.execute("SELECT COUNT(*) n FROM schedule_slots WHERE school_id=? AND tenant_id=? AND is_active=1",(sid,tid)).fetchone()["n"]; teacher_count=conn.execute("SELECT COUNT(*) n FROM class_subjects cs JOIN classes c ON c.id=cs.class_id WHERE c.school_id=? AND cs.teacher_id IS NOT NULL",(sid,)).fetchone()["n"]; room_count=conn.execute("SELECT COUNT(*) n FROM timetable_rooms_v2 WHERE school_id=? AND tenant_id=? AND status='active'",(sid,tid)).fetchone()["n"]
@@ -6537,8 +6536,7 @@ def timetable_revision(version_id):
     conn=get_db(); v=_tt_version(conn,version_id)
     if not v: conn.close(); flash("Timetable version not found.","error"); return redirect(url_for("timetable_hub"))
     new_no=conn.execute("SELECT COALESCE(MAX(version_number),0)+1 n FROM timetable_versions_v2 WHERE school_id=? AND tenant_id=?",(current_school_id(),_tt_tenant(conn))).fetchone()["n"]
-    conn.execute("INSERT INTO timetable_versions_v2(tenant_id,school_id,academic_session_id,term_id,timetable_type_id,version_number,status,validation_status,is_current,parent_version_id,created_by,revision_reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",(_tt_tenant(conn),current_school_id(),v["academic_session_id"],v["term_id"],v["timetable_type_id"],new_no,"DRAFT","PENDING",1,version_id,session.get("user_id"),request.form.get("reason","").strip()))
-    nid=conn.execute("SELECT last_insert_rowid() id").fetchone()["id"]
+    nid=insert_execute(conn,"INSERT INTO timetable_versions_v2(tenant_id,school_id,academic_session_id,term_id,timetable_type_id,version_number,status,validation_status,is_current,parent_version_id,created_by,revision_reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",(_tt_tenant(conn),current_school_id(),v["academic_session_id"],v["term_id"],v["timetable_type_id"],new_no,"DRAFT","PENDING",1,version_id,session.get("user_id"),request.form.get("reason","").strip())).lastrowid
     rows=conn.execute("SELECT day_id,slot_id,class_id,arm_id,subject_id,teacher_id,room_id,entry_type,is_fixed FROM timetable_entries_v2 WHERE timetable_version_id=?",(v["id"],)).fetchall()
     for r in rows: conn.execute("INSERT INTO timetable_entries_v2(tenant_id,school_id,timetable_version_id,day_id,slot_id,class_id,arm_id,subject_id,teacher_id,room_id,entry_type,is_fixed) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",(_tt_tenant(conn),current_school_id(),nid,*r))
     conn.commit(); conn.close(); flash(f"Revision {new_no} created.","success"); return redirect(url_for("timetable_version",version_id=nid))
@@ -10489,7 +10487,7 @@ def _run_billing_email_notifications(conn, now=None):
         FROM billing_notification_events e
         JOIN schools s ON s.id=e.school_id
         JOIN notifications n ON n.school_id=e.school_id AND n.target_role='admin'
-             AND n.title=e.event_key COLLATE NOCASE
+             AND LOWER(n.title)=LOWER(e.event_key)
         WHERE 1=0
     """).fetchall()
     # The notification table has no event-key foreign key, so match by event creation time
