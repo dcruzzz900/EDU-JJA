@@ -1,8 +1,8 @@
 """PostgreSQL-native migration 101: platform_notifications.
 
-Ported from the effective SQLite schema. Depends on the baseline schools table, whose primary key is INTEGER
-(see postgres_schema_base.sql); school_id is declared INTEGER to match it, as in
-every other schools-referencing migration.
+Ported from the effective SQLite schema. Depends on the baseline schools table, whose id is INTEGER (see
+postgres_schema_base.sql); school_id is therefore INTEGER too, like every other
+school-scoped table in this series.
 This migration is registered only with the standalone PostgreSQL migration
 runner; Flask/SQLite startup remains unchanged.
 """

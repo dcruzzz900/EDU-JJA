@@ -7,6 +7,7 @@ indexes, or triggers. dismissed_at remains TEXT for application compatibility.
 from __future__ import annotations
 
 from pg_migrations.postgres_migrations import PostgresMigration
+from pg_migrations.postgres_catalog_checks import TABLE_CONSTRAINTS_SQL
 
 MIGRATION_VERSION = 108
 MIGRATION_NAME = "create_announcement_dismissals"
@@ -64,9 +65,7 @@ def apply_announcement_dismissals(conn) -> None:
         )
 
     constraints = conn.execute(
-        "SELECT constraint_name, constraint_type "
-        "FROM information_schema.table_constraints "
-        "WHERE table_schema = current_schema() AND table_name = ?",
+        TABLE_CONSTRAINTS_SQL,
         ("announcement_dismissals",),
     ).fetchall()
     constraint_types = {str(row["constraint_type"]).upper() for row in constraints}

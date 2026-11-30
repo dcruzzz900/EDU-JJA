@@ -8,7 +8,6 @@ wired into the active Flask/SQLite startup path.
 from __future__ import annotations
 
 from pg_migrations.postgres_migrations import PostgresMigration
-from pg_migrations.postgres_migration_support import IMMUTABLE_ROW_FUNCTION_SQL
 
 
 MIGRATION_VERSION = 100
@@ -37,7 +36,14 @@ MIGRATION_STATEMENTS = (
     )
 )''',
     "CREATE INDEX IF NOT EXISTS idx_security_events_school_time ON security_events (school_id, created_at)",
-    IMMUTABLE_ROW_FUNCTION_SQL,
+    r'''CREATE OR REPLACE FUNCTION app_reject_immutable_row()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    RAISE EXCEPTION '%', TG_ARGV[0] USING ERRCODE = '55000';
+END;
+$$''',
     "DROP TRIGGER IF EXISTS trg_security_events_no_delete ON security_events",
     "CREATE TRIGGER trg_security_events_no_delete BEFORE DELETE ON security_events FOR EACH ROW EXECUTE FUNCTION app_reject_immutable_row('Audit history is append-only')",
     "DROP TRIGGER IF EXISTS trg_security_events_no_update ON security_events",

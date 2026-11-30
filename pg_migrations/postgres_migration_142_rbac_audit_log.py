@@ -7,7 +7,7 @@ This migration remains separate from SQLite startup.
 from __future__ import annotations
 
 from pg_migrations.postgres_migrations import PostgresMigration
-from pg_migrations.postgres_migration_support import IMMUTABLE_ROW_FUNCTION_SQL
+from pg_migrations.postgres_catalog_checks import IMMUTABLE_ROW_FUNCTION_SQL
 
 MIGRATION_VERSION = 142
 MIGRATION_NAME = "create_rbac_audit_log"

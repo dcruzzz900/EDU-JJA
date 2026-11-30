@@ -9,6 +9,7 @@ source table does not declare one.
 from __future__ import annotations
 
 from pg_migrations.postgres_migrations import PostgresMigration
+from pg_migrations.postgres_catalog_checks import TABLE_CONSTRAINTS_SQL
 
 MIGRATION_VERSION = 164
 MIGRATION_NAME = "create_student_ai_consent_events"
@@ -83,8 +84,7 @@ def apply_student_ai_consent_events(conn) -> None:
         raise RuntimeError(f"student_ai_consent_events columns incompatible: missing={missing}, wrong={wrong}")
 
     constraints = conn.execute(
-        "SELECT constraint_name, constraint_type FROM information_schema.table_constraints "
-        "WHERE table_schema = current_schema() AND table_name = ?", ("student_ai_consent_events",),
+        TABLE_CONSTRAINTS_SQL, ("student_ai_consent_events",),
     ).fetchall()
     if any(str(r["constraint_type"]).upper() == "FOREIGN KEY" for r in constraints):
         raise RuntimeError("student_ai_consent_events has unexpected foreign-key constraints")

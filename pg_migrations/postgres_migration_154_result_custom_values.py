@@ -7,6 +7,7 @@ secondary indexes, or triggers.
 from __future__ import annotations
 
 from pg_migrations.postgres_migrations import PostgresMigration
+from pg_migrations.postgres_catalog_checks import TABLE_CONSTRAINTS_SQL
 
 MIGRATION_VERSION = 154
 MIGRATION_NAME = "create_result_custom_values"
@@ -59,8 +60,7 @@ def apply_result_custom_values(conn) -> None:
         raise RuntimeError(f"result_custom_values columns incompatible: missing={missing}, wrong={wrong}")
 
     constraints = conn.execute(
-        "SELECT constraint_name, constraint_type FROM information_schema.table_constraints "
-        "WHERE table_schema=current_schema() AND table_name=?",
+        TABLE_CONSTRAINTS_SQL,
         ("result_custom_values",),
     ).fetchall()
     found_unique = False

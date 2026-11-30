@@ -8,6 +8,7 @@ foreign keys or triggers; this migration does not add any.
 from __future__ import annotations
 
 from pg_migrations.postgres_migrations import PostgresMigration
+from pg_migrations.postgres_catalog_checks import TABLE_CONSTRAINTS_SQL
 
 MIGRATION_VERSION = 130
 MIGRATION_NAME = "create_custom_field_values"
@@ -75,8 +76,7 @@ def apply_custom_field_values(conn) -> None:
         )
 
     constraint_rows = conn.execute(
-        "SELECT constraint_name, constraint_type FROM information_schema.table_constraints "
-        "WHERE table_schema = current_schema() AND table_name = ?",
+        TABLE_CONSTRAINTS_SQL,
         ("custom_field_values",),
     ).fetchall()
     constraints = {str(r["constraint_name"]): str(r["constraint_type"]).upper() for r in constraint_rows}

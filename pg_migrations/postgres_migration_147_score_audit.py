@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from pg_migrations.postgres_migrations import PostgresMigration
-from pg_migrations.postgres_migration_support import IMMUTABLE_ROW_FUNCTION_SQL
+from pg_migrations.postgres_catalog_checks import IMMUTABLE_ROW_FUNCTION_SQL
 
 MIGRATION_VERSION = 147
 MIGRATION_NAME = "create_score_audit"
@@ -21,8 +21,7 @@ MIGRATION_STATEMENTS = (
         difference DOUBLE PRECISION,
         changed_by BIGINT, changed_by_name TEXT, changed_by_role TEXT,
         changed_at TEXT DEFAULT CURRENT_TIMESTAMP,
-        result_status TEXT, reason TEXT, source TEXT,
-        action TEXT, class_arm TEXT, roles_held TEXT, server_timestamp TEXT
+        result_status TEXT, reason TEXT, source TEXT
     )""",
     "CREATE INDEX IF NOT EXISTS idx_score_audit_school ON score_audit (school_id, term_id, class_id, subject_id)",
     "CREATE INDEX IF NOT EXISTS idx_score_audit_student ON score_audit (school_id, student_id)",
@@ -50,8 +49,6 @@ _EXPECTED_COLUMNS = {
     "changed_by_name": ("text", False), "changed_by_role": ("text", False),
     "changed_at": ("text", False), "result_status": ("text", False),
     "reason": ("text", False), "source": ("text", False),
-    "action": ("text", False), "class_arm": ("text", False),
-    "roles_held": ("text", False), "server_timestamp": ("text", False),
 }
 _EXPECTED_INDEXES = {"score_audit_pkey", "idx_score_audit_school", "idx_score_audit_student"}
 _EXPECTED_TRIGGERS = {"trg_score_audit_no_update", "trg_score_audit_no_delete"}
