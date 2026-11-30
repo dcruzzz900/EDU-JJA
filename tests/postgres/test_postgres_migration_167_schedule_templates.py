@@ -50,8 +50,8 @@ class FakeConnection:
 def test_registry_and_migration_identity():
     assert MIGRATION_VERSION == 167
     assert MIGRATION_NAME == "create_schedule_templates"
-    assert POSTGRES_MIGRATIONS[-23].version == 167
-    assert [m.version for m in POSTGRES_MIGRATIONS] == list(range(100, 190))
+    assert POSTGRES_MIGRATIONS[-21].version == 167
+    assert [m.version for m in POSTGRES_MIGRATIONS] == list(range(100, 188))
     assert migration().version == 167
 
 

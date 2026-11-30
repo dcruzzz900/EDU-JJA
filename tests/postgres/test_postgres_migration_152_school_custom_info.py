@@ -10,8 +10,8 @@ def test_migration_identity_and_registry():
     assert item.version == 152
     assert item.name == "create_school_custom_info"
     assert MIGRATION_VERSION == 152
-    assert POSTGRES_MIGRATIONS[-38].version == 152
-    assert [m.version for m in POSTGRES_MIGRATIONS] == list(range(100, 190))
+    assert POSTGRES_MIGRATIONS[-36].version == 152
+    assert [m.version for m in POSTGRES_MIGRATIONS] == list(range(100, 188))
 
 
 def test_source_schema_matches_effective_sqlite_definition():

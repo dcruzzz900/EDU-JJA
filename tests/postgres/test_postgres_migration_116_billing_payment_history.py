@@ -48,7 +48,7 @@ class FakeConnection:
             value = self.types.get(params[0])
             return Result([{"data_type": value}] if value else [])
         if "information_schema.columns" in sql: return Result(self.columns)
-        if "information_schema.table_constraints" in sql or "FROM pg_constraint c" in sql: return Result(self.fks)
+        if "information_schema.table_constraints" in sql: return Result(self.fks)
         if "FROM pg_indexes" in sql: return Result(self.indexes)
         if "information_schema.triggers" in sql: return Result(self.triggers)
         return Result([])
@@ -57,7 +57,7 @@ class FakeConnection:
 def test_billing_payment_history_is_registered_in_order():
     assert MIGRATION_VERSION == 116
     assert MIGRATION_NAME == "create_billing_payment_history"
-    assert [item.version for item in POSTGRES_MIGRATIONS] == list(range(100, 190))
+    assert [item.version for item in POSTGRES_MIGRATIONS] == list(range(100, 188))
     assert next(item for item in POSTGRES_MIGRATIONS if item.version == MIGRATION_VERSION).name == MIGRATION_NAME
 
 

@@ -68,7 +68,7 @@ class FakeConnection:
 def test_registry_and_migration_identity():
     assert MIGRATION_VERSION == 139
     assert MIGRATION_NAME == "create_parent_teacher_messages"
-    assert [item.version for item in POSTGRES_MIGRATIONS] == list(range(100, 190))
+    assert [item.version for item in POSTGRES_MIGRATIONS] == list(range(100, 188))
     assert next(item for item in POSTGRES_MIGRATIONS if item.version == 139).name == MIGRATION_NAME
     assert migration().version == 139
 

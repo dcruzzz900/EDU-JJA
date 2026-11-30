@@ -67,7 +67,7 @@ class FakeConnection:
 def test_migration_registered_in_order():
     assert MIGRATION_VERSION == 127
     assert MIGRATION_NAME == "create_class_subject_requirements_v2"
-    assert [item.version for item in POSTGRES_MIGRATIONS] == list(range(100, 190))
+    assert [item.version for item in POSTGRES_MIGRATIONS] == list(range(100, 188))
     assert next(item for item in POSTGRES_MIGRATIONS if item.version == 127).name == MIGRATION_NAME
     assert migration().version == 127
 

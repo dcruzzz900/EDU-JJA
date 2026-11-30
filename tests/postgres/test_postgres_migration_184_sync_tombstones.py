@@ -46,8 +46,8 @@ class FakeConnection:
 def test_registry_and_migration_identity():
     assert MIGRATION_VERSION == 184
     assert MIGRATION_NAME == "create_sync_tombstones"
-    assert POSTGRES_MIGRATIONS[-6].version == 184
-    assert [m.version for m in POSTGRES_MIGRATIONS] == list(range(100, 190))
+    assert POSTGRES_MIGRATIONS[-4].version == 184
+    assert [m.version for m in POSTGRES_MIGRATIONS] == list(range(100, 188))
     assert migration().version == 184
 
 

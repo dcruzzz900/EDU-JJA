@@ -36,7 +36,7 @@ class FakeConnection:
     def execute(self, sql, params=()):
         self.calls.append((sql, params))
         if "information_schema.columns" in sql: return Result(self.columns)
-        if "information_schema.table_constraints" in sql or "FROM pg_constraint c" in sql: return Result(self.fks)
+        if "information_schema.table_constraints" in sql: return Result(self.fks)
         if "FROM pg_indexes" in sql: return Result(self.indexes)
         if "information_schema.triggers" in sql: return Result(self.triggers)
         return Result([])
@@ -45,7 +45,7 @@ class FakeConnection:
 def test_billing_report_downloads_registered_in_order():
     assert MIGRATION_VERSION == 122
     assert MIGRATION_NAME == "create_billing_report_downloads"
-    assert [item.version for item in POSTGRES_MIGRATIONS] == list(range(100, 190))
+    assert [item.version for item in POSTGRES_MIGRATIONS] == list(range(100, 188))
     assert next(item for item in POSTGRES_MIGRATIONS if item.version == 122).name == MIGRATION_NAME
     assert migration().version == 122
 

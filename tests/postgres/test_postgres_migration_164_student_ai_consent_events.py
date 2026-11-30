@@ -9,8 +9,8 @@ def test_migration_identity_and_registry():
     assert item.version == 164
     assert item.name == MIGRATION_NAME == "create_student_ai_consent_events"
     assert MIGRATION_VERSION == 164
-    assert POSTGRES_MIGRATIONS[-26].version == 164
-    assert [m.version for m in POSTGRES_MIGRATIONS] == list(range(100, 190))
+    assert POSTGRES_MIGRATIONS[-24].version == 164
+    assert [m.version for m in POSTGRES_MIGRATIONS] == list(range(100, 188))
 
 
 def test_effective_sqlite_schema_and_history_behaviour_are_preserved():

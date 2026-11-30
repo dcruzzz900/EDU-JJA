@@ -56,8 +56,8 @@ class FakeConnection:
 def test_registry_and_migration_identity():
     assert MIGRATION_VERSION == 171
     assert MIGRATION_NAME == "create_timetable_types_v2"
-    assert POSTGRES_MIGRATIONS[-19].version == 171
-    assert [m.version for m in POSTGRES_MIGRATIONS] == list(range(100, 190))
+    assert POSTGRES_MIGRATIONS[-17].version == 171
+    assert [m.version for m in POSTGRES_MIGRATIONS] == list(range(100, 188))
     assert migration().version == 171
 
 
