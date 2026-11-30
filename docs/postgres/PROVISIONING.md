@@ -1,59 +1,73 @@
-# Provisioning the PostgreSQL schema (production)
+# Provisioning the PostgreSQL schema
 
-When `DATABASE_URL` is set the app selects PostgreSQL and refuses to start until the schema exists:
+## The error this fixes
 
-> DATABASE_URL is set, but the PostgreSQL schema has not been provisioned (table app_schema_migrations not found).
-
-`tools/provision_postgres.py` creates that schema. It applies the same reviewed artifacts, in the same order, as
-`tools/run_postgres_migrations_live.py` (which only builds a throw-away scratch schema):
-
-1. `postgres_schema_base.sql`, then `postgres_schema_base_additions.sql`
-2. migrations 100-187 through `pg_migrations/postgres_migrations.py`
-3. the generated SQL files: timestamp defaults, uniqueness, tenant / immutability / sync / tombstone / audit /
-   business-rule triggers
-
-## Use
-
-```bash
-pip install -r requirements-postgres.txt
-export DATABASE_URL='postgresql://USER:PW@ep-xxxx.region.aws.neon.tech/neondb?sslmode=require'   # DIRECT host, no "-pooler"
-
-python tools/provision_postgres.py                                    # 1. read-only plan; prints the database name
-python tools/provision_postgres.py --apply --confirm-database neondb  # 2. provision
-python tools/provision_postgres.py --check                            # exit 0 provisioned / 1 needed (deploy scripts)
+```
+Error: DATABASE_URL is set, but the PostgreSQL schema has not been provisioned
+(table app_schema_migrations not found). Provision it first with
+`python tools/provision_postgres.py` (read-only plan by default); see docs/postgres/PROVISIONING.md.
 ```
 
-Run it from a shell or a one-off job, not from the web start command. After it succeeds, run the app with the
-POOLED host if you like; the app only checks that `app_schema_migrations` exists.
+**Meaning.** `DATABASE_URL` points at a PostgreSQL database (for example a new Neon branch) that is still empty.
+In PostgreSQL mode the web app never builds the schema itself: `db.init_db()` only checks that the ledger table
+`app_schema_migrations` exists and stops with this message if it does not. The schema is built once, separately,
+by `tools/provision_postgres.py`.
 
-## Guards
+## Steps
 
-| Guard | Behaviour |
-|---|---|
-| Default is a plan | No flag = connect, classify, print the plan, change nothing. |
-| `--apply` needs `--confirm-database NAME` | `NAME` must equal `current_database()`, so a wrong `DATABASE_URL` cannot be provisioned by accident. |
-| Only an empty schema is built | Any table/view/sequence present without `app_schema_migrations` is **refused** (exit 4). The baseline uses `CREATE TABLE IF NOT EXISTS` and would otherwise merge into unknown state. Nothing is ever dropped or truncated. |
-| Already provisioned | No-op, exit 0. |
-| Behind the code | Only the pending migrations and the SQL files are applied. |
-| Checksum mismatch / database ahead of code | Refused (exit 4). Applied migrations must never change. |
-| Pooled host (`-pooler`) | Refused (exit 4). |
-| One transaction | Everything runs under the migration advisory lock in a single transaction. The runner's own commit is deferred, so `app_schema_migrations` appears only if every stage **and** the verification pass. Any failure rolls back completely; the app's readiness check keeps reporting "not provisioned", which is the true state. |
-| Re-check under the lock | The target is classified again after the lock is taken, so two operators cannot both build it. |
-| Verification before COMMIT | Recorded versions/checksums equal the registry; a second runner pass applies nothing; every table/column in `postgres_required_schema.json` exists (`schema_steps` is SQLite-only and excluded). |
+1. Use the **direct** Neon host (no `-pooler` in the name) with `?sslmode=require`:
+   ```bash
+   pip install -r requirements-postgres.txt
+   export DATABASE_URL='postgresql://USER:PASSWORD@ep-xxxx.region.aws.neon.tech/neondb?sslmode=require'
+   ```
+2. **Plan** (read-only; the session is opened read-only, the server rejects any write):
+   ```bash
+   python tools/provision_postgres.py
+   ```
+   For an empty database it prints `state: EMPTY` and the steps it would run.
+3. **Apply** (needs both flags):
+   ```bash
+   python tools/provision_postgres.py --apply --confirm-provision
+   ```
+4. Restart the web service. It may now use the **pooled** host (`-pooler`) in its `DATABASE_URL`.
 
-Other options: `--schema NAME` (default `public`, which is where the app looks; a different schema is created and
-isolated, but the app would then need a matching `search_path`), `--lock-timeout SECONDS`, `--report PATH`
-(JSON, no credentials), `--skip-shape-check` (only for a diagnosed false positive in the shape comparison).
+Tool-only check with no database: `python tools/provision_postgres.py --check-artifacts`.
 
-Exit codes: `0` ok / nothing to do, `1` (`--check`) needed, `2` failed and rolled back, `3` configuration or connection
-problem, `4` refused by a guard.
+## What `--apply` does
 
-## Recovering from a refusal on a non-empty database
-If an earlier attempt left tables behind (for example the baseline was applied by hand), do **not** force it. Create a
-fresh empty Neon branch/database and provision that, or inspect the existing objects and decide deliberately.
+Everything happens in **one transaction** in the connection's default schema (`public`, where the app looks):
 
-## What is and is not verified
-`tests/postgres/test_provision_postgres.py` runs offline against a transactional fake. It proves the tool's own
-logic (guards, ordering, deferred commit, full rollback on failure in any stage, no credentials in output). It does
-**not** prove how Neon executes the SQL: that evidence is the first run against an empty Neon database, whose
-`--report` output should be kept.
+1. `database/postgres/postgres_schema_base.sql`, then `postgres_schema_base_additions.sql` (empty schema only)
+2. migrations 100-187 through `pg_migrations/postgres_migrations.py` (ledger: `app_schema_migrations`)
+3. the generated SQL files: timestamp defaults, uniqueness, tenant / immutability / sync-timestamp / tombstone /
+   audit-history / business-rule triggers
+4. verification: a second runner pass applies nothing, and every table/column in
+   `postgres_required_schema.json` exists
+
+If any step fails the whole transaction is rolled back, so there is never a half-built schema to clean up.
+A concurrent run waits on the same advisory lock the migration runner uses.
+
+## States and exit codes
+
+| State | Meaning | Plan | `--apply` |
+|---|---|---|---|
+| `EMPTY` | no tables | exit 1 | builds everything |
+| `UPGRADABLE` | ledger exists, newer migrations pending | exit 1 | runs only pending migrations + SQL files |
+| `PROVISIONED` | all migrations applied | exit 0 | nothing to do (exit 0) |
+| `UNMANAGED` | tables exist but no ledger | exit 2 | **refuses**: not created by this tool |
+| `DRIFT` | an applied migration's checksum changed | exit 2 | **refuses**: add a new migration instead |
+
+Exit 3 = usage or connection problem (also: `--apply` through a `-pooler` host without `--allow-pooler`).
+
+## Troubleshooting
+
+* **`UNMANAGED`** - the database already has other tables. Provision an empty database or branch; do not point
+  this at production data.
+* **`FAILED at step ...`** - the error block shows SQLSTATE, message and hint. Nothing was created. Fix and re-run.
+* **Shape check fails but you know why** - `--skip-shape-check` disables only that last verification.
+* **Existing data in SQLite** - provisioning creates empty tables only. Copy data afterwards with
+  `python tools/migrate_sqlite_to_postgres.py --sqlite instance/school.db` (dry run first).
+* To rehearse without touching the real database use a scratch branch, or the scratch-schema runner
+  `tools/run_postgres_migrations_live.py` (see `NEON_TESTING.md`).
+
+Never commit a real `DATABASE_URL`; keep it in the host's environment settings.
