@@ -7,7 +7,7 @@ remains separate from SQLite startup and the existing offline-sync path.
 from __future__ import annotations
 
 from pg_migrations.postgres_migrations import PostgresMigration
-from pg_migrations.postgres_catalog_checks import TABLE_CONSTRAINTS_SQL
+from pg_migrations.postgres_migration_support import TABLE_CONSTRAINTS_SQL
 
 MIGRATION_VERSION = 132
 MIGRATION_NAME = "create_device_credentials"

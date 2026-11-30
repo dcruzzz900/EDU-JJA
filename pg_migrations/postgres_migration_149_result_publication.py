@@ -16,7 +16,7 @@ MIGRATION_STATEMENTS = (
         reviewed_by BIGINT, reviewed_at TEXT,
         approved_by BIGINT, approved_at TEXT,
         published_by BIGINT, published_at TEXT,
-        last_reason TEXT, updated_by BIGINT, updated_at TEXT,
+        last_reason TEXT, updated_by BIGINT, updated_at TEXT, sheet_snapshot TEXT,
         UNIQUE (school_id, class_id, term_id)
     )""",
 )
@@ -30,7 +30,7 @@ _EXPECTED_COLUMNS = {
     "approved_by": ("bigint", False), "approved_at": ("text", False),
     "published_by": ("bigint", False), "published_at": ("text", False),
     "last_reason": ("text", False), "updated_by": ("bigint", False),
-    "updated_at": ("text", False),
+    "updated_at": ("text", False), "sheet_snapshot": ("text", False),
 }
 _EXPECTED_CONSTRAINTS = {
     "result_publication_pkey": "p",
