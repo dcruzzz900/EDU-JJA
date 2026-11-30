@@ -112,6 +112,27 @@ def translate_insert_ignore(sql: str) -> str:
     return rewritten.rstrip().rstrip(";") + " ON CONFLICT DO NOTHING"
 
 
+# SQLite's ``BEGIN IMMEDIATE`` takes the single write lock up front; the application uses it to serialise
+# check-then-write sequences.  PostgreSQL rejects the syntax (and psycopg already opened a transaction), so the
+# adapter maps it to a transaction-scoped advisory lock: released automatically on COMMIT/ROLLBACK, and it keeps
+# the same "one such writer at a time" guarantee the SQLite code was written against.
+BEGIN_WRITE_LOCK_KEY = 7261000000001
+_BEGIN_RE = None
+
+
+def translate_begin(sql: str):
+    """Return ``None`` if ``sql`` is not a SQLite ``BEGIN [DEFERRED|IMMEDIATE|EXCLUSIVE] [TRANSACTION]``;
+    otherwise ``"lock"`` (IMMEDIATE/EXCLUSIVE) or ``"noop"`` (plain/DEFERRED)."""
+    global _BEGIN_RE
+    import re
+    if _BEGIN_RE is None:
+        _BEGIN_RE = re.compile(r"\s*BEGIN(?:\s+(DEFERRED|IMMEDIATE|EXCLUSIVE))?(?:\s+TRANSACTION)?\s*;?\s*$", re.I)
+    m = _BEGIN_RE.match(sql)
+    if not m:
+        return None
+    return "lock" if (m.group(1) or "").upper() in ("IMMEDIATE", "EXCLUSIVE") else "noop"
+
+
 class PostgresCursorAdapter:
     """Translate positional qmarks and supported SQLite insert idioms."""
 
@@ -119,6 +140,13 @@ class PostgresCursorAdapter:
         self._cursor = cursor
 
     def execute(self, sql: str, params=None):
+        begin = translate_begin(sql)
+        if begin == "lock":
+            _run_db_operation(self._cursor.execute, "SELECT pg_advisory_xact_lock(%s)", (BEGIN_WRITE_LOCK_KEY,))
+            return self
+        if begin == "noop":
+            _run_db_operation(self._cursor.execute, "SELECT 1")
+            return self
         sql = translate_insert_ignore(sql)
         if params is None:
             _run_db_operation(self._cursor.execute, sql)
@@ -171,6 +199,7 @@ class PostgresConnectionAdapter:
         self._connection_context = self._pool.connection()
         self._connection = self._connection_context.__enter__()
         self._closed = False
+        self._dirty = False   # statements issued since the last commit()/rollback()
 
     def _ensure_open(self):
         if self._closed:
@@ -178,30 +207,47 @@ class PostgresConnectionAdapter:
 
     def execute(self, sql: str, params=None):
         self._ensure_open()
+        self._dirty = True
         cursor = self._connection.cursor()
         return PostgresCursorAdapter(cursor).execute(sql, params)
 
     def executemany(self, sql: str, seq_of_params: Iterable):
         self._ensure_open()
+        self._dirty = True
         cursor = self._connection.cursor()
         return PostgresCursorAdapter(cursor).executemany(sql, seq_of_params)
 
     def cursor(self):
         self._ensure_open()
+        self._dirty = True    # statements run through the returned cursor are not observable here
         return PostgresCursorAdapter(self._connection.cursor())
 
     def commit(self):
         self._ensure_open()
-        return _run_db_operation(self._connection.commit)
+        result = _run_db_operation(self._connection.commit)
+        self._dirty = False
+        return result
 
     def rollback(self):
         self._ensure_open()
-        return _run_db_operation(self._connection.rollback)
+        result = _run_db_operation(self._connection.rollback)
+        self._dirty = False
+        return result
 
     def close(self):
         if not self._closed:
             self._closed = True
-            self._connection_context.__exit__(None, None, None)
+            try:
+                if not self._dirty:
+                    return
+                # sqlite3's close() DISCARDS uncommitted work, but psycopg_pool's connection() context COMMITS
+                # on a clean exit.  Roll back first so a route that returns early without commit() behaves the
+                # same on both backends (and any advisory lock from BEGIN IMMEDIATE is released).
+                self._connection.rollback()
+            except Exception:
+                pass  # broken connection: the pool discards it on return
+            finally:
+                self._connection_context.__exit__(None, None, None)
 
     def executescript(self, _script):
         raise NotImplementedError(
