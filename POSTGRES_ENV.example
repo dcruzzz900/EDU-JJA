@@ -12,3 +12,7 @@ PG_CONNECT_TIMEOUT=10
 # Migrations / live-run tool: DIRECT host (no "-pooler"), sslmode=require.
 # Running web app (later): POOLED host (contains "-pooler"), sslmode=require.
 # DATABASE_URL=postgresql://USER:PASSWORD@ep-xxxx.region.aws.neon.tech/neondb?sslmode=require
+
+# Provisioning (once per empty database, DIRECT host). Read-only plan first:
+#   python tools/provision_postgres.py
+#   python tools/provision_postgres.py --apply --confirm-database <database name shown by the plan>

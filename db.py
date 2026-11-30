@@ -2011,7 +2011,9 @@ def _check_postgres_ready():
         if row is None or row[0] is None:
             raise RuntimeError(
                 "DATABASE_URL is set, but the PostgreSQL schema has not been provisioned "
-                "(table app_schema_migrations not found). Provision it first; see docs/postgres/."
+                "(table app_schema_migrations not found). Provision it first with "
+                "`python tools/provision_postgres.py` (read-only plan by default); "
+                "see docs/postgres/PROVISIONING.md."
             )
     finally:
         conn.close()
