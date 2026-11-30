@@ -58,3 +58,7 @@ transaction (commit on success, rollback on failure). Parameterised statements s
 
 Tests: `tests/postgres/test_v150_script_execution.py` (fake connection only - proves the runner's behaviour, NOT Neon's).
 The next real evidence is a fresh live run: `python tools/run_postgres_migrations_live.py --confirm-scratch --mode each --drop-schema`.
+
+## Provisioning the real database
+The live run above only ever builds a scratch schema. To create the production schema in an EMPTY database, use the
+guarded `tools/provision_postgres.py`; see `docs/postgres/PROVISIONING.md`.
