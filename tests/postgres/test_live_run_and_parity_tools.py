@@ -37,7 +37,7 @@ def perfect_catalog(expected):
                            "identity": bool(ident), "pos": c["cid"] + 1}
         tables[name] = {
             "columns": cols, "pk": list(t["pk"]),
-            "fks": [{"name": "fk", "from": f["from"], "table": (f["table"][:-4] if f["table"].endswith("_old") and f["table"][:-4] in expected["tables"] else f["table"]), "to": f["to"], "on_delete": f["on_delete"]}
+            "fks": [{"name": "fk", "from": f["from"], "table": f["table"], "to": f["to"], "on_delete": f["on_delete"]}
                     for f in t["fks"]],
             "uniques": [{"name": f"u{i}", "cols": []} for i in range(t["auto_unique_count"])],
             "indexes": {n: {"unique": i["unique"], "cols": list(i["cols"]), "plain": i["plain"],
@@ -107,9 +107,9 @@ def test_dry_run_passes_without_a_database():
     assert live.main(["--dry-run"]) == 0
 
 
-def test_registry_is_contiguous_100_to_189():
+def test_registry_is_contiguous_100_to_187():
     migs = live.load_migrations()
-    assert [m.version for m in migs] == list(range(100, 190))
+    assert [m.version for m in migs] == list(range(100, 188))
 
 
 class FakeCursor:

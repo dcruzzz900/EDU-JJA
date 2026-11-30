@@ -42,7 +42,7 @@ def test_metadata_and_registry():
     m = migration()
     assert (m.version, m.name, m.source) == (103, MIGRATION_NAME, MIGRATION_SOURCE)
     assert MIGRATION_VERSION == 103 and MIGRATION_NAME == "create_educational_domains"
-    assert [item.version for item in POSTGRES_MIGRATIONS] == list(range(100, 190))
+    assert [item.version for item in POSTGRES_MIGRATIONS] == list(range(100, 188))
 
 
 def test_creates_reviewed_shape_and_composite_uniqueness():

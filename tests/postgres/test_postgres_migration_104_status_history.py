@@ -42,7 +42,7 @@ def test_metadata_and_registry():
     m = migration()
     assert (m.version, m.name, m.source) == (104, MIGRATION_NAME, MIGRATION_SOURCE)
     assert MIGRATION_VERSION == 104 and MIGRATION_NAME == "create_status_history"
-    assert [item.version for item in POSTGRES_MIGRATIONS] == list(range(100, 190))
+    assert [item.version for item in POSTGRES_MIGRATIONS] == list(range(100, 188))
 
 
 def test_creates_reviewed_table_shape():
