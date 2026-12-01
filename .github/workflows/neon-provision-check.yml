@@ -1,10 +1,11 @@
+
 name: Neon PostgreSQL Provisioning
 
 on:
   workflow_dispatch:
     inputs:
       confirm_provision:
-        description: "Confirm provisioning the temporary Neon test database"
+        description: "Confirm provisioning the temporary Neon disposable database"
         required: true
         type: boolean
         default: false
@@ -34,11 +35,11 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements-postgres.txt
 
-      - name: Verify empty database
+      - name: Inspect temporary Neon database (read-only)
         shell: bash
         run: |
           set +e
-          python tools/provision_postgres.py
+          python tools/provision_postgres.py --environment disposable
           status=$?
           set -e
 
@@ -52,9 +53,12 @@ jobs:
       - name: Provision temporary Neon database
         if: ${{ inputs.confirm_provision }}
         run: |
-          python tools/provision_postgres.py --apply --confirm-provision
+          python tools/provision_postgres.py \
+            --environment disposable \
+            --apply \
+            --confirm-disposable
 
       - name: Verify provisioned database
         if: ${{ inputs.confirm_provision }}
         run: |
-          python tools/provision_postgres.py
+          python tools/provision_postgres.py --environment disposable
