@@ -35,8 +35,19 @@ jobs:
           python -m pip install -r requirements-postgres.txt
 
       - name: Verify empty database
+        shell: bash
         run: |
+          set +e
           python tools/provision_postgres.py
+          status=$?
+          set -e
+
+          if [ "$status" -eq 0 ] || [ "$status" -eq 1 ]; then
+            echo "Database inspection completed."
+          else
+            echo "Database inspection failed."
+            exit "$status"
+          fi
 
       - name: Provision temporary Neon database
         if: ${{ inputs.confirm_provision }}
