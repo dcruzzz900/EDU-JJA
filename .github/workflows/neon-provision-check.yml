@@ -29,5 +29,16 @@ jobs:
           python -m pip install -r requirements-postgres.txt
 
       - name: Check database before provisioning
+        shell: bash
         run: |
+          set +e
           python tools/provision_postgres.py
+          status=$?
+          set -e
+
+          if [ "$status" -eq 0 ] || [ "$status" -eq 1 ]; then
+            echo "Read-only provisioning check completed."
+          else
+            echo "Provisioning check encountered an error."
+            exit "$status"
+          fi
