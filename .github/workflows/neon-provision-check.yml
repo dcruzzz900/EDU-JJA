@@ -1,15 +1,21 @@
-name: Neon PostgreSQL Provisioning Check
+name: Neon PostgreSQL Provisioning
 
 on:
   workflow_dispatch:
+    inputs:
+      confirm_provision:
+        description: "Confirm provisioning the temporary Neon test database"
+        required: true
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
-  provision-check:
+  provision:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 60
 
     env:
       DATABASE_URL: ${{ secrets.NEON_DIRECT_DATABASE_URL }}
@@ -28,17 +34,16 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements-postgres.txt
 
-      - name: Check database before provisioning
-        shell: bash
+      - name: Verify empty database
         run: |
-          set +e
           python tools/provision_postgres.py
-          status=$?
-          set -e
 
-          if [ "$status" -eq 0 ] || [ "$status" -eq 1 ]; then
-            echo "Read-only provisioning check completed."
-          else
-            echo "Provisioning check encountered an error."
-            exit "$status"
-          fi
+      - name: Provision temporary Neon database
+        if: ${{ inputs.confirm_provision }}
+        run: |
+          python tools/provision_postgres.py --apply --confirm-provision
+
+      - name: Verify provisioned database
+        if: ${{ inputs.confirm_provision }}
+        run: |
+          python tools/provision_postgres.py
