@@ -2012,8 +2012,7 @@ def _check_postgres_ready():
             raise RuntimeError(
                 "DATABASE_URL is set, but the PostgreSQL schema has not been provisioned "
                 "(table app_schema_migrations not found). Provision it first with "
-                "`python tools/provision_postgres.py` (read-only plan by default); "
-                "see docs/postgres/PROVISIONING.md."
+                "tools/provision_postgres.py (plan first, then --apply); see docs/postgres/PROVISIONING.md."
             )
     finally:
         conn.close()
