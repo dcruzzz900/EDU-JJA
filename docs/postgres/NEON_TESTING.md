@@ -59,7 +59,5 @@ transaction (commit on success, rollback on failure). Parameterised statements s
 Tests: `tests/postgres/test_v150_script_execution.py` (fake connection only - proves the runner's behaviour, NOT Neon's).
 The next real evidence is a fresh live run: `python tools/run_postgres_migrations_live.py --confirm-scratch --mode each --drop-schema`.
 
-## Provisioning the real database (not a scratch schema)
-The scratch-schema runner above only rehearses. To build the schema the web app actually uses (the fix for
-`DATABASE_URL is set, but the PostgreSQL schema has not been provisioned`), see `PROVISIONING.md` and run
-`python tools/provision_postgres.py` (read-only plan) then `--apply --confirm-provision`.
+## Provisioning a real (non-scratch) schema
+For the schema the application actually uses, see `PROVISIONING.md` and `tools/provision_postgres.py` (plan first, one all-or-nothing transaction, explicit confirmation, TXT/JSON reports).
