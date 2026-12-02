@@ -310,6 +310,7 @@ app.config["PERMANENT_SESSION_LIFETIME"] = datetime.timedelta(days=30)
 # Make sure the database exists and is migrated, whether this file is run
 # directly (python app.py) or imported by a production server (e.g. the
 # WSGI file on PythonAnywhere, or gunicorn).
+import db_failover
 init_db()
 from billing_finalization import billing_finalization_bp
 app.register_blueprint(billing_finalization_bp)
@@ -605,7 +606,12 @@ def healthz():
     conn = get_db()
     conn.execute("SELECT 1").fetchone()
     conn.close()
-    resp = jsonify({"status": "ok"})
+    body = {"status": "ok"}
+    fb = db_failover.status()
+    if fb["backend"]:                              # PostgreSQL is configured but unusable: serving from SQLite
+        body.update(database="sqlite-fallback", reason=fb["reason_code"], since=fb["since"],
+                    writes_during_fallback=fb["writes_during_fallback"])
+    resp = jsonify(body)
     resp.headers["Cache-Control"] = "no-store"     # the connectivity monitor needs a LIVE answer
     return resp
 

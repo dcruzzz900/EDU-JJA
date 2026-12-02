@@ -5,6 +5,7 @@ import datetime as _dt
 import secrets as _secrets
 from werkzeug.security import generate_password_hash
 from db_compat import utc_today_iso, insert_returning_id
+import db_failover as _fo
 
 # DATA_DIR lets a host with an ephemeral filesystem (e.g. Railway) point the
 # database, uploaded logos/materials and the generated secret key at a
@@ -49,21 +50,73 @@ _WAL = _wal_wanted()
 
 
 def use_postgres():
-    """True only when DATABASE_URL is set (non-empty). Otherwise SQLite stays in use."""
+    """True when DATABASE_URL is set (non-empty): PostgreSQL is the *configured* backend.
+    Otherwise SQLite stays in use.  Whether PostgreSQL is currently *usable* is db_failover's business."""
     return bool((os.environ.get("DATABASE_URL") or "").strip())
 
 
-def get_db():
-    if use_postgres():
-        # Lazy import: SQLite-only installs never need psycopg. A DATABASE_URL that is
-        # not postgresql:// / postgres:// raises ValueError here rather than silently
-        # falling back to SQLite.
-        from pg_runtime.postgres_dbapi import PostgresConnectionAdapter
-        return PostgresConnectionAdapter()
-    conn = sqlite3.connect(DB_PATH, timeout=30)
+_fo.configure(INSTANCE_DIR)
+_sqlite_ready_lock = __import__("threading").Lock()
+_sqlite_ready = False
+
+
+def _sqlite_connect(track=True):
+    # In fallback the connection records whether SQLite was written to, which decides if returning to PostgreSQL is safe.
+    factory = _fo.TrackedConnection if (track and _fo.in_fallback()) else sqlite3.Connection
+    conn = sqlite3.connect(DB_PATH, timeout=30, factory=factory)
     conn.row_factory = sqlite3.Row
     configure_connection(conn, wal=_WAL)
     return conn
+
+
+def _pg_probe():
+    """One short-lived direct check of the configured PostgreSQL (no pool): returns (ok, reason_code, detail).
+    Read-only: connects, asks whether app_schema_migrations exists."""
+    try:
+        import psycopg
+    except ImportError as exc:
+        return False, "driver_missing", exc
+    dsn = (os.environ.get("DATABASE_URL") or "").strip()
+    try:
+        with psycopg.connect(dsn, connect_timeout=_fo.probe_timeout(), autocommit=True) as c:
+            row = c.execute("SELECT to_regclass('app_schema_migrations')").fetchone()
+    except Exception as exc:
+        return False, "connection_failed", exc
+    if row is None or row[0] is None:
+        return False, "schema_not_provisioned", "table app_schema_migrations not found"
+    return True, "ok", ""
+
+
+def _ensure_sqlite_ready():
+    """First use of the SQLite fallback: create/migrate the local database once per process (never touches PostgreSQL)."""
+    global _sqlite_ready
+    if _sqlite_ready:
+        return
+    with _sqlite_ready_lock:
+        if not _sqlite_ready:
+            _init_sqlite()
+            _sqlite_ready = True
+
+
+def get_db():
+    if use_postgres() and not _fo.in_fallback():
+        try:
+            # Lazy import: SQLite-only installs never need psycopg. A DATABASE_URL that is
+            # not postgresql:// / postgres:// raises ValueError here: a configuration mistake is
+            # never hidden by the fallback.
+            from pg_runtime.postgres_dbapi import PostgresConnectionAdapter
+            return PostgresConnectionAdapter()
+        except ValueError:
+            raise
+        except Exception as exc:
+            if not _fo.fallback_enabled():
+                raise
+            _fo.trip("driver_missing" if isinstance(exc, ImportError) else "connection_failed", exc)
+    elif use_postgres() and _fo.maybe_recover(_pg_probe):
+        return get_db()
+    if use_postgres():
+        _ensure_sqlite_ready()
+    return _sqlite_connect()
 
 
 # ---------------------------------------------------------------------------
@@ -1979,6 +2032,25 @@ def _run_migrations_with_lock(conn):
             except (ImportError, AttributeError):
                 pass
 
+def _init_sqlite(reset=False):
+    os.makedirs(INSTANCE_DIR, exist_ok=True)
+    if reset and os.path.exists(DB_PATH):
+        os.remove(DB_PATH)
+
+    fresh = not os.path.exists(DB_PATH)
+    conn = _sqlite_connect(track=False)     # setup work is not "data written during an outage"
+    try:
+        _run_migrations_with_lock(conn)
+
+        # SKIP_DEMO_SEED=1 (recommended for any public deployment): don't create
+        # the demo school with its well-known admin/teacher passwords. Create the
+        # first Super Admin with create_super_admin.py instead.
+        if fresh and not os.environ.get("SKIP_DEMO_SEED"):
+            seed(conn)
+    finally:
+        conn.close()
+
+
 def _check_postgres_ready():
     """PostgreSQL mode never runs the SQLite migrations. The schema is provisioned
     separately (see docs/postgres/); here we only fail early with a clear message."""
@@ -1999,22 +2071,21 @@ def init_db(reset=False):
     if use_postgres():
         if reset:
             raise RuntimeError("init_db(reset=True) is SQLite-only; refusing to reset a PostgreSQL database")
-        _check_postgres_ready()
+        if not _fo.fallback_enabled():
+            _check_postgres_ready()         # fail-fast mode: raises with the provisioning instructions
+            return
+        ok, code, detail = _pg_probe()
+        if ok:
+            if _fo.previous_fallback_had_writes():
+                import logging
+                logging.getLogger("db_failover").warning(
+                    "An earlier run wrote data to the SQLite fallback database (%s). That data is NOT in PostgreSQL; "
+                    "see docs/postgres/SQLITE_FALLBACK.md before relying on either copy.", DB_PATH)
+            return
+        _fo.trip(code, detail)
+        _ensure_sqlite_ready()
         return
-    os.makedirs(INSTANCE_DIR, exist_ok=True)
-    if reset and os.path.exists(DB_PATH):
-        os.remove(DB_PATH)
-
-    fresh = not os.path.exists(DB_PATH)
-    conn = get_db()
-    _run_migrations_with_lock(conn)
-
-    # SKIP_DEMO_SEED=1 (recommended for any public deployment): don't create
-    # the demo school with its well-known admin/teacher passwords. Create the
-    # first Super Admin with create_super_admin.py instead.
-    if fresh and not os.environ.get("SKIP_DEMO_SEED"):
-        seed(conn)
-    conn.close()
+    _init_sqlite(reset)
 
 
 def seed_school_defaults(conn, school_id):
