@@ -13,13 +13,19 @@ services:
     disk:
       name: school-result-system-staging-data
       mountPath: /var/data
-      sizeGB: 10
+      sizeGB: 2   # must match the live disk; Render disks can only grow, never shrink
     envVars:
       - key: FLASK_ENV
         value: production
       - key: SESSION_COOKIE_SECURE
         value: "1"
       - key: DATA_DIR
+        value: /var/data
+      # Persistent-disk guard (persistent_storage.py): the app refuses to start unless /var/data is a real mounted
+      # disk, so school.db and uploads can never silently land on temporary storage.
+      - key: REQUIRE_PERSISTENT_DISK
+        value: "1"
+      - key: PERSISTENT_MOUNT_PATH
         value: /var/data
       - key: SKIP_DEMO_SEED
         value: "1"

@@ -7,6 +7,13 @@ if not os.environ.get('SECRET_KEY'):
     warnings.append('SECRET_KEY is not explicitly set; configure a stable Railway SECRET_KEY before production.')
 if os.environ.get('SKIP_DEMO_SEED','0') != '1':
     warnings.append('SKIP_DEMO_SEED is not 1; verify that demo seeding is intentionally disabled in production.')
+try:
+    import persistent_storage
+    if persistent_storage.persistence_required():
+        persistent_storage.validate_data_dir()
+        print('Persistent disk: OK (%s is a mounted, writable disk)' % os.environ.get('DATA_DIR'))
+except Exception as exc:      # PersistentStorageError, or an import problem
+    errors.append('Persistent disk check failed: %s' % exc)
 if os.environ.get('DATA_DIR') and not os.path.isdir(os.environ['DATA_DIR']):
     warnings.append(f"DATA_DIR does not currently exist: {os.environ['DATA_DIR']}")
 if os.environ.get('FLASK_ENV') == 'development':

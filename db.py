@@ -10,8 +10,11 @@ import db_failover as _fo
 # DATA_DIR lets a host with an ephemeral filesystem (e.g. Railway) point the
 # database, uploaded logos/materials and the generated secret key at a
 # persistent volume (e.g. DATA_DIR=/data). Left unset, behaviour is unchanged.
-INSTANCE_DIR = os.environ.get("DATA_DIR") or os.path.join(os.path.dirname(__file__), "instance")
-DB_PATH = os.path.join(INSTANCE_DIR, "school.db")
+# On Render (or with REQUIRE_PERSISTENT_DISK=1) persistent_storage refuses to start unless DATA_DIR is on the mounted
+# disk, so the database can never silently land on temporary storage.
+import persistent_storage
+INSTANCE_DIR = persistent_storage.resolve_data_dir(os.path.join(os.path.dirname(__file__), "instance"))
+DB_PATH = os.path.join(INSTANCE_DIR, persistent_storage.DB_FILE_NAME)
 
 
 def format_dmy(value):
@@ -2033,7 +2036,10 @@ def _run_migrations_with_lock(conn):
                 pass
 
 def _init_sqlite(reset=False):
+    if reset and persistent_storage.persistence_required():
+        raise RuntimeError("init_db(reset=True) is refused while a persistent disk is required (it would delete school.db)")
     os.makedirs(INSTANCE_DIR, exist_ok=True)
+    persistent_storage.assert_safe_to_initialise(INSTANCE_DIR, DB_PATH)
     if reset and os.path.exists(DB_PATH):
         os.remove(DB_PATH)
 
@@ -2047,6 +2053,12 @@ def _init_sqlite(reset=False):
         # first Super Admin with create_super_admin.py instead.
         if fresh and not os.environ.get("SKIP_DEMO_SEED"):
             seed(conn)
+        tables = conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchone()[0]
+        conn.commit()
+        marker = persistent_storage.record_initialised(INSTANCE_DIR, DB_PATH, tables=tables)
+        import logging
+        logging.getLogger("db").warning("SQLite ready at %s (%s, %d tables%s)", DB_PATH, "new" if fresh else "existing", tables,
+                                        f", boot #{marker['boot_count']}" if marker else "")
     finally:
         conn.close()
 

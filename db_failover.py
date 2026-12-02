@@ -71,7 +71,10 @@ def _int_env(name: str, default: int, lo: int, hi: int) -> int:
 
 
 def fallback_enabled() -> bool:
-    return _flag("DB_FALLBACK_TO_SQLITE", True)
+    # Where a persistent disk is required (Render) the automatic PostgreSQL->SQLite fallback is OFF unless
+    # DB_FALLBACK_TO_SQLITE=1 is set explicitly: no silent switch of storage backend.
+    import persistent_storage
+    return _flag("DB_FALLBACK_TO_SQLITE", not persistent_storage.persistence_required())
 
 
 def auto_recover_enabled() -> bool:

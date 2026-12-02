@@ -625,7 +625,9 @@ def readyz():
         conn.close()
         if verdict != "ok":
             return jsonify({"status": "not_ready", "database": "integrity_check_failed"}), 503
-        resp = jsonify({"status": "ready", "database": "ok"})
+        import persistent_storage, db as _db_mod
+        resp = jsonify({"status": "ready", "database": "ok",
+                        "storage": persistent_storage.status(INSTANCE_DIR, _db_mod.DB_PATH)})
         resp.headers["Cache-Control"] = "no-store"
         return resp
     except Exception:
