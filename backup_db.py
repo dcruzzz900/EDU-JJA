@@ -21,31 +21,33 @@ import db  # noqa: E402
 
 
 def make_backup(dest_dir=None, keep=14):
+    import sqlite_ops
     dest_dir = dest_dir or os.path.join(db.INSTANCE_DIR, "backups")
     os.makedirs(dest_dir, exist_ok=True)
     stamp = datetime.datetime.utcnow().strftime("%Y%m%d-%H%M%S")
     target = os.path.join(dest_dir, f"school-{stamp}.db")
-    src = sqlite3.connect(db.DB_PATH, timeout=60)
-    try:
-        dst = sqlite3.connect(target)
+
+    def has_schools(path):
+        c = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
         try:
-            src.backup(dst)                  # consistent snapshot, even while the site is busy
+            c.execute("SELECT COUNT(*) FROM schools").fetchone()
+        except sqlite3.Error as exc:
+            return f"no schools table: {exc}"
         finally:
-            dst.close()
-    finally:
-        src.close()
-    check = sqlite3.connect(target)
+            c.close()
+        return None
+
     try:
-        verdict = check.execute("PRAGMA integrity_check").fetchone()[0]
+        sqlite_ops.safe_backup(db.DB_PATH, target, check=has_schools)    # paged online backup, verified, atomic rename
+    except RuntimeError as exc:
+        raise SystemExit(f"Backup FAILED: {exc}")
+    check = sqlite3.connect(f"file:{target}?mode=ro", uri=True)
+    try:
         schools = check.execute("SELECT COUNT(*) FROM schools").fetchone()[0]
     finally:
         check.close()
-    if verdict != "ok":
-        os.remove(target)
-        raise SystemExit(f"Backup FAILED its integrity check ({verdict}); it was discarded.")
-    old = sorted(f for f in os.listdir(dest_dir) if f.startswith("school-") and f.endswith(".db"))
-    for name in old[:-keep] if keep > 0 else []:
-        os.remove(os.path.join(dest_dir, name))
+    sqlite_ops.remove_stale_partials(dest_dir)
+    sqlite_ops.prune_backups(dest_dir, "school-", ".db", keep)
     return target, schools
 
 

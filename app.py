@@ -163,6 +163,48 @@ def pdf_response(buf, download_name):
     inline = request.args.get("inline") == "1"
     return send_file(buf, mimetype="application/pdf", as_attachment=not inline, download_name=download_name)
 
+
+# ---------- background PDF generation (opt-in with ?background=1; the normal download routes are unchanged) ----------
+import pdf_jobs as _pdf_jobs
+_pdf_runtime = {}
+
+
+def _pdf_job_runtime():
+    """Lazily create the job store + worker pool (one per process)."""
+    if not _pdf_runtime:
+        env = os.environ
+        store = _pdf_jobs.PdfJobStore(
+            os.path.join(INSTANCE_DIR, "pdf_jobs"),
+            ttl_s=_pdf_jobs._int_env(env, "PDF_JOB_TTL_SECONDS", 24 * 3600, 60, 7 * 24 * 3600),
+            stale_s=_pdf_jobs._int_env(env, "PDF_JOB_STALE_SECONDS", 20 * 60, 60, 24 * 3600),
+            max_active_per_school=_pdf_jobs._int_env(env, "PDF_JOB_MAX_ACTIVE_PER_SCHOOL", 3, 1, 20))
+        _pdf_runtime["store"] = store
+        _pdf_runtime["runner"] = _pdf_jobs.PdfJobRunner(store, workers=_pdf_jobs._int_env(env, "PDF_JOB_WORKERS", 1, 1, 4))
+    return _pdf_runtime["store"], _pdf_runtime["runner"]
+
+
+def enqueue_pdf_job(kind, filename, render, back_url=None):
+    """Queue ``render`` (a zero-argument function that returns the PDF) and send the browser to the status page.
+
+    Call it AFTER the request's database connection is closed and everything the render needs has been loaded, so the
+    long render never holds a database transaction.  The caller's session is copied so the render sees the same
+    school/user (tenant isolation) as the request that started it."""
+    store, runner = _pdf_job_runtime()
+    snapshot = _session_for_pdf()
+    try:
+        job = store.create(kind=kind, school_id=current_school_id(), user_id=session.get("user_id"), filename=filename)
+    except _pdf_jobs.TooManyJobs as exc:
+        flash(f"{exc} Please wait for one to finish, then try again.", "error")
+        return redirect(back_url or request.referrer or url_for("dashboard"))
+
+    def in_app_context(fn):
+        with app.test_request_context("/"):
+            session.update(snapshot)
+            return fn()
+
+    runner.submit(job, render, context=in_app_context)
+    return redirect(url_for("pdf_job_page", job_id=job["id"], back=back_url) if back_url else url_for("pdf_job_page", job_id=job["id"]))
+
 from email_utils import send_email, send_platform_email
 from reports import build_csv, build_xlsx
 from security_audit import run_security_audit
@@ -381,6 +423,25 @@ def _internal_server_error(_error):
     # Do not expose stack traces, SQL details, filesystem paths, or secrets
     # to end users. Flask still logs the underlying exception server-side.
     return "An internal server error occurred. Please try again.", 500
+
+
+import sqlite_ops
+
+
+@app.errorhandler(sqlite3.OperationalError)
+def _database_busy(error):
+    """SQLite 'database is locked' that survived busy_timeout and the retry wrapper: answer 503 + Retry-After instead of
+    a 500.  The offline sync client treats 5xx as 'retry later', so queued changes are kept and replayed.  Any other
+    OperationalError is re-raised unchanged (it is a real fault and still becomes the generic 500)."""
+    if not sqlite_ops.is_lock_error(error):
+        raise error
+    app.logger.warning("database busy on %s %s: %s", request.method, request.path, error)
+    message = "The system is busy saving other changes. Please try again in a moment."
+    wants_json = request.path.startswith("/api/") or request.is_json or request.accept_mimetypes.best == "application/json"
+    response = jsonify({"ok": False, "busy": True, "retry": True, "error": message}) if wants_json else app.make_response((message, 503))
+    response.status_code = 503
+    response.headers["Retry-After"] = "3"
+    return response
 
 
 # ---------- Role & permission helpers ----------
@@ -6707,6 +6768,7 @@ STUDENT_ATTENDANCE_STATUSES = ("present", "absent", "late", "excused")
 
 @app.route("/my-class/<int:class_id>/roll-call", methods=["GET", "POST"])
 @login_required()
+@sqlite_ops.retry_on_lock
 def roll_call(class_id):
     conn = get_db()
     class_row = _require_own_class(conn, class_id)
@@ -7059,6 +7121,7 @@ def _score_boot(class_row, subject_row, config, students, existing, grade_bands,
 
 @app.route("/scores/<int:class_id>/<int:subject_id>", methods=["GET", "POST"])
 @login_required()
+@sqlite_ops.retry_on_lock
 def score_entry(class_id, subject_id):
     conn = get_db()
     term = current_term(conn)
@@ -7158,6 +7221,7 @@ def score_entry(class_id, subject_id):
 
 @app.route("/api/scores/<int:class_id>/<int:subject_id>/row", methods=["POST"])
 @login_required()
+@sqlite_ops.retry_on_lock
 def api_score_row(class_id, subject_id):
     """V106: save ONE student's score row from the React score-entry grid (JSON in, JSON out). It applies exactly the rules of the
     form POST above - same permission scope, same assigned-teacher check, same result lock, same range validation, same
@@ -7758,14 +7822,57 @@ def broadsheet_pdf(class_id):
     school = get_school(conn, current_school_id())
     logo_path = _stored_path(NS_LOGOS, school["logo_filename"]) if school else None
     conn.close()
-    buf = build_broadsheet_pdf(
-        class_row, term, subjects, rows,
+    render_args = dict(
         school_name=school["name"] if school else None,
         logo_path=logo_path, student_full_name=student_full_name,
         font_choice=school["pdf_font"] if school else "Helvetica",
         use_ca3=_ca3_on(),
     )
-    return pdf_response(buf, f"broadsheet_{class_row['name']}_{term['name']}.pdf".replace(" ", "_"))
+    fname = f"broadsheet_{class_row['name']}_{term['name']}.pdf".replace(" ", "_")
+    if request.args.get("background") == "1":
+        return enqueue_pdf_job("broadsheet", fname, lambda: build_broadsheet_pdf(class_row, term, subjects, rows, **render_args),
+                               back_url=url_for("broadsheet", class_id=class_id, term_id=term["id"]))
+    buf = build_broadsheet_pdf(class_row, term, subjects, rows, **render_args)
+    return pdf_response(buf, fname)
+
+
+# ---- status / download of background PDF jobs (job state lives in pdf_jobs.py; ownership is checked on every request)
+def _owned_pdf_job(job_id):
+    store, _runner = _pdf_job_runtime()
+    return store.owned_by(job_id, current_school_id(), session.get("user_id"))
+
+
+@app.route("/pdf-jobs/<job_id>")
+@login_required()
+def pdf_job_page(job_id):
+    job = _owned_pdf_job(job_id)
+    if not job:
+        return "That PDF job was not found (it may have expired).", 404
+    back = request.args.get("back", "")
+    back = back if back.startswith("/") and not back.startswith("//") else None      # same-site paths only
+    return render_template("pdf_job.html", job=_pdf_jobs.public_view(job), back_url=back)
+
+
+@app.route("/pdf-jobs/<job_id>/status")
+@login_required()
+def pdf_job_status(job_id):
+    job = _owned_pdf_job(job_id)
+    if not job:
+        return jsonify({"ok": False, "error": "not found"}), 404
+    response = jsonify(_pdf_jobs.public_view(job))
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.route("/pdf-jobs/<job_id>/download")
+@login_required()
+def pdf_job_download(job_id):
+    job = _owned_pdf_job(job_id)
+    store, _runner = _pdf_job_runtime()
+    path = store.pdf_path(job_id) if job else None
+    if not job or job["status"] != _pdf_jobs.DONE or not path or not os.path.exists(path):
+        return "That PDF is not ready or has expired.", 404
+    return send_file(path, mimetype="application/pdf", as_attachment=True, download_name=job["filename"])
 
 
 @app.route("/cumulative/<int:class_id>")
@@ -8880,14 +8987,18 @@ def class_results_pdf(class_id):
 
     data_list = [build_result_data(conn, s["id"], term["id"]) for s in students]
     conn.close()
-    buf = build_class_results_pdf(
-        data_list, term, school_name=school["name"] if school else None,
+    fname = f"all_results_{class_row['name']}_{term['name']}.pdf".replace(" ", "_")
+    render_args = dict(
+        school_name=school["name"] if school else None,
         logo_path=logo_path, student_full_name=student_full_name,
         font_choice=school["pdf_font"] if school else "Helvetica",
         accent_color=school["result_accent_color"] if school and school["result_accent_color"] else "#0b2a6f",
         name_align=school["name_align"] if school else None,
     )
-    fname = f"all_results_{class_row['name']}_{term['name']}.pdf".replace(" ", "_")
+    if request.args.get("background") == "1":
+        return enqueue_pdf_job("class_results", fname, lambda: build_class_results_pdf(data_list, term, **render_args),
+                               back_url=url_for("class_results_list", class_id=class_id, term_id=term["id"]))
+    buf = build_class_results_pdf(data_list, term, **render_args)
     return send_file(buf, mimetype="application/pdf", as_attachment=True, download_name=fname)
 
 
@@ -9105,6 +9216,7 @@ def download_material(material_id):
 
 @app.route("/admin/staff-attendance", methods=["GET", "POST"])
 @login_required("admin", "sub_admin")
+@sqlite_ops.retry_on_lock
 def staff_attendance():
     conn = get_db()
     school_id = current_school_id()
@@ -9264,6 +9376,7 @@ def report_staff_attendance(fmt=None):
 
 @app.route("/staff-attendance/check-in", methods=["POST"])
 @login_required()
+@sqlite_ops.retry_on_lock
 def staff_attendance_check_in():
     conn=get_db(); sid=current_school_id(); uid=session.get("user_id")
     if session.get("role") not in ("admin","sub_admin","teacher"):
@@ -9282,6 +9395,7 @@ def staff_attendance_check_in():
 
 @app.route("/staff-attendance/check-out", methods=["POST"])
 @login_required()
+@sqlite_ops.retry_on_lock
 def staff_attendance_check_out():
     conn=get_db(); sid=current_school_id(); uid=session.get("user_id")
     if session.get("role") not in ("admin","sub_admin","teacher"):
@@ -10530,6 +10644,7 @@ def _run_billing_email_notifications(conn, now=None):
         else:
             conn.execute("UPDATE billing_email_delivery SET recipient=?,subject=?,updated_at=CURRENT_TIMESTAMP WHERE id=?", (recipient,subject,row["id"]))
 
+        conn.commit()   # short transactions: release the write lock BEFORE the (slow) SMTP call; the 'pending' row is the retry record
         ok, msg = send_platform_email(recipient, subject, message)
         if ok:
             conn.execute("UPDATE billing_email_delivery SET status='sent',attempt_count=attempt_count+1,last_error=NULL,sent_at=?,updated_at=CURRENT_TIMESTAMP WHERE id=?", (_iso_utc(now), row["id"]))
@@ -12283,6 +12398,7 @@ def platform_approve_activation(school_id):
     if not school or school['activation_status']!='pending': conn.close(); flash('School activation request is not pending.','error'); return redirect(url_for('platform_schools'))
     code,expires=generate_activation_code(conn,school_id,created_by=session.get('platform_admin_name'))
     conn.execute("UPDATE platform_activation_requests SET status='approved',approved_by=?,approved_at=CURRENT_TIMESTAMP,activation_code_delivery_status='pending' WHERE school_id=? AND status='pending'",(session.get('platform_admin_name'),school_id))
+    conn.commit()   # short transactions: commit the approval and release the write lock BEFORE the (slow) SMTP call
     sent,msg=(False,'No registered email on file.')
     if school['registered_email']: sent,msg=send_platform_email(school['registered_email'],f"School activation approved — {school['name']}",f"Your school activation has been approved.\n\nActivation code: {code}\nExpires: {format_dmy(expires)}\n\nEnter this code on the secure Activate School page. The code is single-use and must not be shared publicly.")
     delivery='email' if sent else 'not_configured'; conn.execute("UPDATE platform_activation_requests SET activation_code_delivery_channel=?,activation_code_delivery_status=?,activation_code_sent_at=CURRENT_TIMESTAMP WHERE school_id=? AND status='approved'",(delivery,'sent' if sent else 'not_configured',school_id))

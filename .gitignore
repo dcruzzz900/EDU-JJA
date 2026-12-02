@@ -1,0 +1,12 @@
+# runtime data - never commit
+instance/
+provisioning_reports/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.partial
+# python / tooling
+__pycache__/
+*.pyc
+.pytest_cache/

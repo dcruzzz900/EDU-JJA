@@ -55,18 +55,11 @@ def make_backup(keep=14, include_files=True, prefix="school"):
         raise RuntimeError("There is no database to back up yet.")
     stamp = _stamp()
     target = os.path.join(backup_dir(), f"{prefix}-{stamp}.db")
-    src = sqlite3.connect(db.DB_PATH, timeout=60)
+    import sqlite_ops
     try:
-        dst = sqlite3.connect(target)
-        try:
-            src.backup(dst)
-        finally:
-            dst.close()
-    finally:
-        src.close()
-    if not verify(target):
-        os.remove(target)
-        raise RuntimeError("The backup failed its integrity check and was discarded.")
+        sqlite_ops.safe_backup(db.DB_PATH, target, check=lambda p: None if verify(p) else "not a My School Hub database")
+    except RuntimeError as exc:
+        raise RuntimeError(f"The backup failed its integrity check and was discarded. ({exc})")
     if include_files:
         folders = [(n, os.path.join(db.INSTANCE_DIR, n)) for n in FILE_DIRS if os.path.isdir(os.path.join(db.INSTANCE_DIR, n))]
         if folders:
@@ -81,12 +74,10 @@ def make_backup(keep=14, include_files=True, prefix="school"):
 
 
 def _prune(keep):
-    if keep <= 0:
-        return
+    import sqlite_ops
     for pattern_prefix, suffix in (("school-", ".db"), ("files-", ".zip")):
-        names = sorted(f for f in os.listdir(backup_dir()) if f.startswith(pattern_prefix) and f.endswith(suffix))
-        for old in names[:-keep]:
-            os.remove(os.path.join(backup_dir(), old))
+        sqlite_ops.prune_backups(backup_dir(), pattern_prefix, suffix, keep)
+    sqlite_ops.remove_stale_partials(backup_dir())
 
 
 def list_backups():
@@ -108,15 +99,8 @@ def restore_backup(name):
     safety = None
     if os.path.exists(db.DB_PATH):
         safety = os.path.join(backup_dir(), f"pre-restore-{_stamp()}.db")
-        src = sqlite3.connect(db.DB_PATH, timeout=60)
-        try:
-            dst = sqlite3.connect(safety)
-            try:
-                src.backup(dst)
-            finally:
-                dst.close()
-        finally:
-            src.close()
+        import sqlite_ops
+        sqlite_ops.safe_backup(db.DB_PATH, safety)
     tmp = db.DB_PATH + ".restoring"
     shutil.copyfile(path, tmp)
     if not verify(tmp):

@@ -38,13 +38,14 @@ def format_dmy(value):
 
 
 # Many devices sync at once (a whole staff room reconnecting on Monday morning), and SQLite
-# lets only one connection write at a time. Two settings make that orderly instead of failing:
-#   - busy_timeout: a writer WAITS (up to 30 s) for the lock instead of erroring after 5 s;
-#   - WAL journal mode: readers no longer block the writer, and vice versa.
-# WAL needs a normal local disk, so it is on when DATA_DIR is set (Railway volume, own server)
-# and off by default otherwise (some shared hosts' file systems don't support it well).
-#     SQLITE_WAL=1  force on      SQLITE_WAL=0  force off
-_WAL = os.environ.get("SQLITE_WAL") == "1" or (os.environ.get("SQLITE_WAL") != "0" and bool(os.environ.get("DATA_DIR")))
+# lets only one connection write at a time.  sqlite_ops.configure_connection makes that orderly:
+#   - WAL journal mode (on by default; SQLITE_WAL=0 forces it off, and it stays off on PythonAnywhere whose
+#     network file system cannot provide WAL's shared memory): readers no longer block the writer and vice versa;
+#   - busy_timeout (default 30 s, SQLITE_BUSY_TIMEOUT_MS, clamped 1-120 s): a second writer WAITS instead of failing;
+#   - synchronous=NORMAL (safe in WAL), a capped -wal file, an in-memory temp store and a modest page cache.
+# Bounded retry for the one case waiting cannot fix is in sqlite_ops.retry_on_lock (used on the write routes).
+from sqlite_ops import configure_connection, wal_wanted as _wal_wanted
+_WAL = _wal_wanted()
 
 
 def use_postgres():
@@ -61,14 +62,7 @@ def get_db():
         return PostgresConnectionAdapter()
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout = 30000")
-    conn.execute("PRAGMA foreign_keys = OFF")
-    if _WAL:
-        try:
-            conn.execute("PRAGMA journal_mode = WAL")
-            conn.execute("PRAGMA synchronous = NORMAL")
-        except sqlite3.Error:
-            pass        # a file system that can't do WAL: carry on in the default mode
+    configure_connection(conn, wal=_WAL)
     return conn
 
 
@@ -1929,35 +1923,17 @@ def _pre_migration_backup():
     """Create and integrity-check a SQLite snapshot before schema changes.
 
     The snapshot lives beside the persistent database, so a Railway Volume keeps
-    it across deployments.  No application data is modified by this function.
+    it across deployments.  It is written atomically (see sqlite_ops.safe_backup).
+    No application data is modified by this function.
     """
-    os.makedirs(_migration_backup_path(), exist_ok=True)
+    import sqlite_ops
+    folder = _migration_backup_path()
+    os.makedirs(folder, exist_ok=True)
     stamp = _dt.datetime.utcnow().strftime("%Y%m%d-%H%M%S")
-    target = os.path.join(_migration_backup_path(), f"pre-migration-{stamp}.db")
-    src = sqlite3.connect(DB_PATH, timeout=60)
-    dst = sqlite3.connect(target, timeout=60)
-    try:
-        src.backup(dst)
-    finally:
-        dst.close()
-        src.close()
-    check = sqlite3.connect(target, timeout=30)
-    try:
-        verdict = check.execute("PRAGMA integrity_check").fetchone()[0]
-        if verdict != "ok":
-            raise RuntimeError(f"Pre-migration backup failed integrity check: {verdict}")
-    finally:
-        check.close()
-    # Keep the latest 10 migration snapshots.
-    backups = sorted(
-        f for f in os.listdir(_migration_backup_path())
-        if f.startswith("pre-migration-") and f.endswith(".db")
-    )
-    for old in backups[:-10]:
-        try:
-            os.remove(os.path.join(_migration_backup_path(), old))
-        except OSError:
-            pass
+    target = os.path.join(folder, f"pre-migration-{stamp}.db")
+    sqlite_ops.safe_backup(DB_PATH, target)
+    sqlite_ops.remove_stale_partials(folder)
+    sqlite_ops.prune_backups(folder, "pre-migration-", ".db", 10)     # keep the latest 10 migration snapshots
     return target
 
 
@@ -1995,6 +1971,7 @@ def _run_migrations_with_lock(conn):
                 backup = _pre_migration_backup()
                 os.environ["LAST_MIGRATION_BACKUP"] = backup
             run_migrations(conn)
+            ensure_sqlite_performance_indexes(conn)
         finally:
             try:
                 import fcntl
@@ -2911,6 +2888,7 @@ def migration_050_parent_portal(conn):
 STEPS.append(("parent_portal", migration_050_parent_portal))
 
 STEPS.append(("registration_security_v52_finalize", migration_051_registration_security_spec))
+
 STEPS.append(("auth_signup_audit_v52", migration_052_auth_signup_audit_spec))
 
 
@@ -4462,3 +4440,40 @@ def migration_089_offline_sync_v113(conn):
 
 
 STEPS.append(("offline_sync_v113", migration_089_offline_sync_v113))
+
+
+# Indexes found by running EXPLAIN QUERY PLAN over every query the application issues: each one below turns a
+# full-table scan (or an on-the-fly temporary index) into an index search for student / class / subject / session
+# lookups.  All are IF NOT EXISTS, touch no data, and are safe to re-run.
+SQLITE_PERFORMANCE_INDEXES = (
+    ("idx_terms_session_active", "terms", "session_id, is_active"),                      # terms of a session, active term
+    ("idx_sessions_school_active", "sessions", "school_id, is_active"),                  # the school's active session
+    ("idx_enrollments_session_class", "enrollments", "session_id, class_id"),            # class roster for a session
+    ("idx_scores_term_subject", "scores", "term_id, subject_id"),                        # score sheet / result per term+subject
+    ("idx_score_history_student", "score_history", "student_id, term_id"),               # history + student deletion
+    ("idx_class_subjects_subject", "class_subjects", "subject_id"),                      # classes taking a subject
+    ("idx_class_subjects_teacher", "class_subjects", "teacher_id"),                      # a teacher's assignments
+    ("idx_classes_form_teacher", "classes", "form_teacher_id"),                          # a teacher's form class
+    ("idx_result_publication_class_term", "result_publication", "class_id, term_id"),    # publication lock check
+    ("idx_students_school_active_name", "students", "school_id, is_active, last_name"),  # school-wide student lists
+    ("idx_students_lower_username", "students", "lower(username)"),                      # case-insensitive username checks
+)
+
+
+def ensure_sqlite_performance_indexes(conn):
+    """Create any missing index above.  Deliberately NOT a registered migration step: these indexes are a SQLite
+    tuning detail, so they stay out of the migration/step counts the verified PostgreSQL migration set is built from.
+    Idempotent and cheap: when every index already exists it only reads sqlite_master and takes no write lock.
+    Returns the names it created."""
+    present = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+    created = []
+    for name, table, columns in SQLITE_PERFORMANCE_INDEXES:
+        if name not in present and table_exists(conn, table):
+            conn.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {table}({columns})")
+            created.append(name)
+    if created:
+        conn.execute("PRAGMA optimize")
+        conn.commit()
+    return created
+
+

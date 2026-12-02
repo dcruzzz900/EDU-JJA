@@ -17,6 +17,7 @@ This module adds three things around that replay, without touching the routes th
                   server-date-only attendance rule must never be bypassed silently.
 3. Visibility   - status / report / conflict endpoints for the Sync Center page.
 """
+from sqlite_ops import retry_on_lock
 import datetime
 import hashlib
 import json
@@ -382,6 +383,7 @@ def _register_routes():
 
     @sync_bp.route("/api/sync/report", methods=["POST"])
     @login_required()
+    @retry_on_lock
     def sync_report():
         """The browser reports how a sync run went, so administrators can see device activity."""
         b = request.get_json(silent=True) or {}
