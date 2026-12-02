@@ -20,3 +20,12 @@ def test_render_guide_documents_postgres_and_object_storage_gates():
     assert "Cloudflare R2" in guide
     assert "tenant-isolation" in guide
     assert "Neon" in guide
+
+
+def test_render_blueprint_requires_the_persistent_disk_guard():
+    config = (ROOT / "render.yaml").read_text(encoding="utf-8")
+    assert "REQUIRE_PERSISTENT_DISK" in config
+    assert "PERSISTENT_MOUNT_PATH" in config
+    assert "sizeGB: 2" in config          # matches the live 2 GB disk; Render disks cannot shrink
+    assert (ROOT / "persistent_storage.py").exists()
+    assert (ROOT / "docs" / "PERSISTENT_DISK.md").exists()
