@@ -17,7 +17,7 @@
         {% endfor %}
     </select>
 </form>
-{% if not pub_state or pub_state.published %}<a class="btn btn-primary" href="{{ url_for('class_results_pdf', class_id=class_row.id, term_id=term.id) }}">⬇ Download All Results as One PDF</a>{% else %}<span class="badge">{{ pub_state.label }} — preview only; PDF unlocks after publication</span>{% endif %}
+{% if not pub_state or pub_state.published %}<a class="btn btn-primary" href="{{ url_for('class_results_pdf', class_id=class_row.id, term_id=term.id) }}">⬇ Download All Results as One PDF</a> <a class="btn" href="{{ url_for('class_results_pdf', class_id=class_row.id, term_id=term.id, background=1) }}" title="For big classes: prepare the PDF in the background and download it when ready">Prepare in background</a>{% else %}<span class="badge">{{ pub_state.label }} — preview only; PDF unlocks after publication</span>{% endif %}
 
 <div class="card">
     <div class="table-responsive"><table class="table table-hover align-middle">
