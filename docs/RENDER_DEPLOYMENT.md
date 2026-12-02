@@ -57,3 +57,9 @@ Keep the SQLite source and its backup unchanged through the migration/acceptance
 ## V149 update: file storage
 File storage now goes through `file_storage/` and is configured by `STORAGE_BACKEND` (`local` or `r2`). Staging stays on `local`.
 Follow `docs/R2_STORAGE.md` for the Cloudflare R2 cut-over. Neon remains a separate later gate.
+
+## Persistent disk guard (v150h)
+
+The service refuses to start unless `/var/data` is a real, writable, mounted disk, so `school.db` and uploads can never
+silently land on temporary storage. See [PERSISTENT_DISK.md](PERSISTENT_DISK.md) for the fresh-database procedure,
+verification commands and troubleshooting.
