@@ -49,9 +49,12 @@ class GuardUnitTests(unittest.TestCase):
     def test_valid_mounted_disk_is_accepted(self):
         self.assertEqual(ps.validate_data_dir(self.env(), **self.kw), os.path.normpath(self.mount))
 
-    def test_missing_data_dir_is_refused(self):
+    def test_missing_data_dir_is_refused_when_no_disk_is_attached(self):
         with self.assertRaisesRegex(ps.PersistentStorageError, "DATA_DIR is not set"):
-            ps.validate_data_dir(self.env(DATA_DIR=""), **self.kw)
+            ps.validate_data_dir(self.env(DATA_DIR=""), app_dir="/srv/app", ismount=lambda p: False, temp_roots=())
+
+    def test_missing_data_dir_uses_the_attached_disk(self):
+        self.assertEqual(ps.validate_data_dir(self.env(DATA_DIR=""), **self.kw), os.path.normpath(self.mount))
 
     def test_relative_path_is_refused(self):
         with self.assertRaisesRegex(ps.PersistentStorageError, "absolute"):
@@ -142,7 +145,9 @@ class StartupRefusalTests(unittest.TestCase):
         self.assertIn("PersistentStorageError", proc.stderr)
         self.assertIn(fragment, proc.stderr)
 
-    def test_render_without_data_dir_will_not_start(self):
+    def test_render_without_data_dir_and_without_disk_will_not_start(self):
+        if os.path.ismount("/var/data"):
+            self.skipTest("a disk is mounted at /var/data here, so DATA_DIR would be auto-detected")
         self.assert_refused({"RENDER": "true"}, "DATA_DIR is not set")
 
     def test_render_with_unmounted_path_will_not_start_and_creates_nothing(self):
@@ -180,6 +185,17 @@ class RealDiskEndToEnd(unittest.TestCase):
     def tool(self, phase):
         env = dict(BASE_ENV, **self.ENV)
         return subprocess.run([sys.executable, "scripts/verify_persistent_disk.py", phase], cwd=ROOT, env=env, capture_output=True, text=True, timeout=600)
+
+    def test_00_data_dir_forgotten_but_disk_attached_still_uses_the_disk(self):
+        proc = run_app({"RENDER": "true"})        # DATA_DIR deliberately not set
+        self.assertEqual(proc.returncode, 0, proc.stderr[-1500:])
+        self.assertIn("DB /var/data/school.db", proc.stdout)
+        for name in ("school.db", ".storage_marker.json"):
+            os.remove(os.path.join("/var/data", name))
+        shutil.rmtree("/var/data/backups", True)
+        for name in os.listdir("/var/data"):
+            if name.startswith(("school.db", "migration")):
+                os.remove(os.path.join("/var/data", name))
 
     def test_01_fresh_database_is_created_on_the_disk_with_full_schema(self):
         self.assertFalse(os.path.exists("/var/data/school.db"))
