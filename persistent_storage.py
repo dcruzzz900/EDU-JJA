@@ -97,6 +97,8 @@ def validate_data_dir(env: Mapping[str, str] | None = None, *, app_dir: str | No
     app_dir = app_dir or os.path.dirname(os.path.abspath(__file__))
     raw = (env.get("DATA_DIR") or "").strip()
     mount = mount_path(env)
+    if not raw and os.path.isdir(mount) and ismount(os.path.realpath(mount)):
+        raw = mount        # DATA_DIR forgotten, but the persistent disk IS attached: use it (never temporary storage)
     if not raw:
         raise PersistentStorageError(
             f"DATA_DIR is not set, so the database would be created on temporary storage and lost on restart. "
@@ -132,7 +134,10 @@ def resolve_data_dir(default_dir: str, env: Mapping[str, str] | None = None) -> 
     """The single place db.INSTANCE_DIR comes from."""
     env = os.environ if env is None else env
     if persistence_required(env):
-        return validate_data_dir(env)
+        data_dir = validate_data_dir(env)
+        if env is os.environ and not (os.environ.get("DATA_DIR") or "").strip():
+            os.environ["DATA_DIR"] = data_dir          # keep every other reader of DATA_DIR in agreement
+        return data_dir
     return env.get("DATA_DIR") or default_dir
 
 

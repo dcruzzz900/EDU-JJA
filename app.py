@@ -8144,6 +8144,36 @@ def freeze_legacy_published_sheets():
         conn.close()
 
 
+def class_teacher_sign_date(conn, class_id, term_id):
+    """The Class Teacher's sign date is ONE date per class and term (the teacher signs the whole class's report sheets on
+    one day). Returns (date_iso, signed_by_user_id) as recorded on the class's sheets, or (None, None).
+
+    A sheet that has no date of its own (a student who joined after the date was set, a sheet saved blank earlier, a
+    sheet never opened) therefore shows the class date instead of a blank. If old data holds more than one date the most
+    common one wins (the latest on a tie). Reads only; nothing is written here."""
+    if not class_id or not term_id:
+        return None, None
+    term = conn.execute("SELECT session_id FROM terms WHERE id=?", (term_id,)).fetchone()
+    if not term:
+        return None, None
+    found = conn.execute(
+        "SELECT sti.teacher_signed_date d, sti.teacher_signed_by b FROM student_term_info sti "
+        "JOIN students s ON s.id=sti.student_id "
+        "LEFT JOIN enrollments e ON e.student_id=s.id AND e.session_id=? "
+        "WHERE sti.term_id=? AND COALESCE(e.class_id, s.class_id)=? AND s.is_active=1 "
+        "AND TRIM(COALESCE(sti.teacher_signed_date,''))<>''",
+        (term["session_id"], term_id, class_id),
+    ).fetchall()
+    if not found:
+        return None, None
+    counts = {}
+    for row in found:
+        counts[row["d"]] = counts.get(row["d"], 0) + 1
+    date = max(counts, key=lambda d: (counts[d], d))
+    signers = [row["b"] for row in found if row["d"] == date and row["b"]]
+    return date, (max(signers) if signers else None)
+
+
 def build_result_data(conn, student_id, term_id):
     student = conn.execute("SELECT * FROM students WHERE id=?", (student_id,)).fetchone()
     historical_class_id = student_class_for_term(conn, student_id, term_id)
@@ -8207,6 +8237,13 @@ def build_result_data(conn, student_id, term_id):
         "teacher_comment": None, "principal_comment": None, "teacher_signed_by": None, "principal_signed_by": None,
         "promotion_status": None, "result_date": None, "attendance_source": "auto",
     }
+    # The Teacher Sign Date belongs to the whole class: a sheet without a date of its own shows the class's date.
+    if not (info.get("teacher_signed_date") or "").strip():
+        _class_date, _class_signer = class_teacher_sign_date(conn, historical_class_id, term_id)
+        if _class_date:
+            info["teacher_signed_date"] = _class_date
+            if not info.get("teacher_signed_by") and _class_signer:
+                info["teacher_signed_by"] = _class_signer
     average = my_row["average"] if my_row else 0
     school = get_school(conn, school_id)
     if school and (school["auto_teacher_comment"] or school["auto_principal_comment"]):
@@ -8797,13 +8834,25 @@ def result_extra(student_id):
         # V101: a form teacher saving ratings with the Principal's comment shown is NOT an error: that field is
         # ignored (the stored principal comment is kept) and the rest of the form is saved.
     # sign dates follow the same ownership as the comments they belong to
-    if not can_edit_teacher_comment(conn, student_row["class_id"]):
+    # The Teacher Sign Date is one date for the whole class and term. What this sheet showed (and the form pre-filled)
+    # before the save is its own date, or else the class's date.
+    sign_date_note = None
+    sheet_class_id = student_class_for_term(conn, student_id, term_id) or student_row["class_id"]
+    _own_date = (ex.get("teacher_signed_date") or "").strip() or None
+    _class_date, _class_signer = class_teacher_sign_date(conn, sheet_class_id, term_id)
+    _shown_date = _own_date or _class_date
+    can_sign_teacher = can_edit_teacher_comment(conn, student_row["class_id"])
+    teacher_date_sent = "teacher_signed_date" in request.form       # a post without the field never wipes the class date
+    if not can_sign_teacher or not teacher_date_sent:
         teacher_signed_date = ex.get("teacher_signed_date")
+    teacher_date_changed = bool(can_sign_teacher and teacher_date_sent and teacher_signed_date != _shown_date)
     if not can_edit_principal_comment():
         principal_signed_date = ex.get("principal_signed_date")
     teacher_signed_by = ex.get("teacher_signed_by")
-    if teacher_signed_date and teacher_signed_date != ex.get("teacher_signed_date") and session.get("role") == "teacher":
+    if teacher_date_changed and teacher_signed_date and session.get("role") == "teacher":
         teacher_signed_by = session["user_id"]
+    elif teacher_signed_date and not _own_date and not teacher_signed_by and not teacher_date_changed:
+        teacher_signed_by = _class_signer            # this sheet just takes over the class's date and its signer
     principal_signed_by = ex.get("principal_signed_by")
     if principal_signed_date and principal_signed_date != ex.get("principal_signed_date") and can_edit_principal_comment():
         principal_signed_by = session["user_id"]
@@ -8869,28 +8918,59 @@ def result_extra(student_id):
     # A sign date is a one-time, whole-cohort event (the teacher/principal signs on one day, not a
     # separate day per student), so changing it here also applies it to every OTHER student it covers
     # for this term: the Class/Form Teacher's date to the rest of their own class, the Principal's date
-    # to the rest of the school. Only the date and who-signed-it are touched on those other students —
+    # to the rest of the school. Only the date and who-signed-it are touched on those other students --
     # every other field of their own student_term_info row (comments, attendance, etc.) is untouched.
     # A class whose result is locked (submitted/approved/published) is skipped, same as the single-
     # student save above would refuse to touch it.
+    # Teacher date, class-wide:
+    #   * changed (set, replaced or cleared) -> every sheet of the class gets exactly that;
+    #   * unchanged but present            -> only sheets that are still blank are filled in (never overwrites).
+    # Sheets with no row/date of their own also read the class date when they are displayed (build_result_data), so a
+    # student who joins later shows it too.
     session_row = conn.execute("SELECT session_id FROM terms WHERE id=?", (term_id,)).fetchone()
     session_id = session_row["session_id"] if session_row else None
-    if session_id and teacher_signed_date and teacher_signed_date != ex.get("teacher_signed_date"):
+    if session_id and can_sign_teacher and teacher_date_sent and (teacher_date_changed or teacher_signed_date) \
+            and v63_core.publication_status(conn, current_school_id(), sheet_class_id, term_id) not in v63_core.LOCKED_STATES:
         classmates = conn.execute(
-            "SELECT s.id FROM students s LEFT JOIN enrollments e ON e.student_id=s.id AND e.session_id=? "
+            "SELECT s.id, sti.teacher_signed_date AS d FROM students s "
+            "LEFT JOIN enrollments e ON e.student_id=s.id AND e.session_id=? "
+            "LEFT JOIN student_term_info sti ON sti.student_id=s.id AND sti.term_id=? "
             "WHERE COALESCE(e.class_id, s.class_id)=? AND s.is_active=1 AND s.id!=?",
-            (session_id, student_row["class_id"], student_id),
+            (session_id, term_id, sheet_class_id, student_id),
         ).fetchall()
+        touched = 0
         for mate in classmates:
-            conn.execute(
-                "INSERT INTO student_term_info (student_id, term_id, teacher_signed_date, teacher_signed_by) VALUES (?,?,?,?) "
-                "ON CONFLICT(student_id, term_id) DO UPDATE SET teacher_signed_date=excluded.teacher_signed_date, teacher_signed_by=excluded.teacher_signed_by",
-                (mate["id"], term_id, teacher_signed_date, teacher_signed_by),
-            )
-        if classmates:
+            current = (mate["d"] or "").strip()
+            if teacher_date_changed:
+                if teacher_signed_date:
+                    if current == teacher_signed_date:
+                        continue
+                    conn.execute(
+                        "INSERT INTO student_term_info (student_id, term_id, teacher_signed_date, teacher_signed_by) VALUES (?,?,?,?) "
+                        "ON CONFLICT(student_id, term_id) DO UPDATE SET teacher_signed_date=excluded.teacher_signed_date, teacher_signed_by=excluded.teacher_signed_by",
+                        (mate["id"], term_id, teacher_signed_date, teacher_signed_by),
+                    )
+                else:
+                    if not current:
+                        continue
+                    conn.execute("UPDATE student_term_info SET teacher_signed_date=NULL WHERE student_id=? AND term_id=?", (mate["id"], term_id))
+            else:
+                if current:
+                    continue
+                conn.execute(
+                    "INSERT INTO student_term_info (student_id, term_id, teacher_signed_date, teacher_signed_by) VALUES (?,?,?,?) "
+                    "ON CONFLICT(student_id, term_id) DO UPDATE SET teacher_signed_date=excluded.teacher_signed_date, teacher_signed_by=excluded.teacher_signed_by "
+                    "WHERE TRIM(COALESCE(student_term_info.teacher_signed_date,''))=''",
+                    (mate["id"], term_id, teacher_signed_date, teacher_signed_by),
+                )
+            touched += 1
+        if touched:
             _pc.audit(conn, {"type": "staff", "id": session.get("user_id"), "name": session.get("name"), "role": _actor_role_label(),
                              "school_id": current_school_id(), "tenant_id": session.get("tenant_id")}, "teacher_sign_date_applied_to_class",
-                      "class", student_row["class_id"], {"term_id": term_id, "date": teacher_signed_date, "students_affected": len(classmates)}, ip=request.remote_addr)
+                      "class", sheet_class_id, {"term_id": term_id, "date": teacher_signed_date, "students_affected": touched}, ip=request.remote_addr)
+            sign_date_note = (f"Teacher sign date applied to {touched} other report sheet{'s' if touched != 1 else ''} in this class."
+                              if teacher_signed_date else
+                              f"Teacher sign date cleared on {touched} other report sheet{'s' if touched != 1 else ''} in this class.")
     if session_id and principal_signed_date and principal_signed_date != ex.get("principal_signed_date"):
         schoolmates = conn.execute(
             "SELECT s.id student_id, COALESCE(e.class_id, s.class_id) class_id FROM students s "
@@ -8920,6 +9000,8 @@ def result_extra(student_id):
     conn.commit()
     conn.close()
     flash("Report card details updated.", "success")
+    if sign_date_note:
+        flash(sign_date_note, "success")
     return redirect(url_for("result", student_id=student_id, term_id=term_id))
 
 
