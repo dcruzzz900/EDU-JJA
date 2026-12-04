@@ -1,6 +1,6 @@
 from flask import (
     Flask, render_template, request, redirect, url_for, session, flash,
-    send_file, send_from_directory, g, jsonify,
+    send_file, send_from_directory, g, jsonify, make_response,
 )
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
@@ -315,6 +315,17 @@ init_db()
 from billing_finalization import billing_finalization_bp
 app.register_blueprint(billing_finalization_bp)
 
+# Verified SQLite backups, R2 off-site copies, safe restore (Super Admin only). The maintenance gate is registered as the
+# FIRST before_request hook so nothing touches the database while a restore is being applied; the scheduler starts once per
+# deployment (see backup_scheduler.py) and is off in development unless BACKUP_SCHEDULER=1.
+import backup_restore as _backup_restore
+import backup_scheduler as _backup_scheduler
+import backup_service as _backup_service
+from backup_routes import backup_bp
+app.register_blueprint(backup_bp)
+_backup_restore.install_gate(app, os.path.join(INSTANCE_DIR, "backups", "sqlite"))
+_backup_scheduler.maybe_start()
+
 
 # ---------- CSRF protection ----------
 # Every form in this app posts data with a browser session cookie, which is
@@ -626,8 +637,14 @@ def readyz():
         if verdict != "ok":
             return jsonify({"status": "not_ready", "database": "integrity_check_failed"}), 503
         import persistent_storage, db as _db_mod
-        resp = jsonify({"status": "ready", "database": "ok",
-                        "storage": persistent_storage.status(INSTANCE_DIR, _db_mod.DB_PATH)})
+        _storage = persistent_storage.status(INSTANCE_DIR, _db_mod.DB_PATH)
+        try:
+            _bk = _backup_service.read_json(os.path.join(INSTANCE_DIR, "backups", "sqlite", "status.json"), {}) or {}
+            _storage["backup"] = {"last_success_at": (_bk.get("last_success") or {}).get("finished_at"),
+                                  "last_failure_at": (_bk.get("last_failure") or {}).get("finished_at")}
+        except Exception:
+            pass
+        resp = jsonify({"status": "ready", "database": "ok", "storage": _storage})
         resp.headers["Cache-Control"] = "no-store"
         return resp
     except Exception:
@@ -1314,10 +1331,37 @@ def require_cumulative_enabled(conn):
 def service_worker():
     """Offline-capable worker (V113): caches the app shell and the pages a signed-in user has opened, and shows
     a friendly offline page otherwise. Writes made offline are queued by the page scripts, not by this worker."""
-    resp = send_from_directory("static", "service-worker.js", mimetype="application/javascript")
+    # V151: the worker's cache version is a hash of the static files themselves, so ANY changed CSS/JS/icon gives a new worker (and a fresh,
+    # separately named cache) without anybody remembering to bump a number. The browser also re-checks the engine file the worker imports.
+    src = open(os.path.join(app.static_folder, "service-worker.js"), encoding="utf-8").read()
+    resp = make_response(src.replace("__SH_BUILD__", _static_build_id()))
+    resp.mimetype = "application/javascript"
     resp.headers["Service-Worker-Allowed"] = "/"
     resp.headers["Cache-Control"] = "no-store"
     return resp
+
+
+_STATIC_BUILD = {"at": 0.0, "id": "dev"}
+
+
+def _static_build_id():
+    """Short content hash of every file under /static (about 1 MB: cheap). Recomputed at most every 5 minutes."""
+    import hashlib as _hl, time as _t
+    if _t.time() - _STATIC_BUILD["at"] < 300 and _STATIC_BUILD["id"] != "dev":
+        return _STATIC_BUILD["id"]
+    h = _hl.sha256()
+    root = app.static_folder or ""
+    for base, _dirs, files in sorted(os.walk(root)):
+        for name in sorted(files):
+            full = os.path.join(base, name)
+            try:
+                h.update(os.path.relpath(full, root).replace(os.sep, "/").encode())
+                with open(full, "rb") as fh:
+                    h.update(fh.read())
+            except OSError:
+                continue
+    _STATIC_BUILD.update(at=_t.time(), id="b" + h.hexdigest()[:10])
+    return _STATIC_BUILD["id"]
 
 
 @app.route("/manifest.json")
@@ -11795,6 +11839,7 @@ def platform_backups():
     import os as _os
     import sqlite3 as _sqlite3
     import backup_db as _backup_db
+    import backup_routes as _backup_routes
     dest = _backup_db.db.INSTANCE_DIR + "/backups"
     _os.makedirs(dest, exist_ok=True)
     files=[]
@@ -11811,19 +11856,21 @@ def platform_backups():
         except Exception:
             size=0; schools=0; status="FAILED"
         files.append({"name":name,"size":size,"schools":schools,"status":status})
-    return render_template("platform_backups.html", backups=files)
+    return render_template("platform_backups.html", bk=_backup_routes.dashboard_context(), legacy=files)
 
 
 @app.route("/platform/backups/create", methods=["POST"])
 @platform_admin_required
 def platform_backup_create():
-    import backup_db as _backup_db
+    """Manual backup: runs in the background (snapshot, verify, upload to R2, confirm) so the request returns at once."""
+    import backup_routes as _backup_routes
     try:
-        path, schools = _backup_db.make_backup(keep=14)
-        log_audit(get_db(), "platform_admin", session.get("platform_admin_name"), "database_backup_created", details=f"Verified backup created ({schools} schools)")
-        flash("Verified database backup created successfully.", "success")
+        if _backup_routes.start_manual_backup():
+            flash("Backup started. It is verified and uploaded in the background; this page shows the result.", "success")
+        else:
+            flash("A backup or restore is already running.", "error")
     except Exception as exc:
-        flash(f"Backup failed safely: {exc}", "error")
+        flash(f"Backup could not be started: {_backup_service.redact(exc)}", "error")
     return redirect(url_for("platform_backups"))
 
 

@@ -16,6 +16,12 @@ This module adds three things around that replay, without touching the routes th
                   resolve automatically. Attendance replayed after its day has passed is parked too, because the
                   server-date-only attendance rule must never be bypassed silently.
 3. Visibility   - status / report / conflict endpoints for the Sync Center page.
+
+V151 additions: (a) a change id is CLAIMED ('processing') before the route runs, so two requests carrying the same id at the same time (a tab and
+the service worker, a double retry) can never both run the route; the second one gets 503 + Retry-After and the device simply retries and then
+receives the stored result. A claim whose request died is taken over after CLAIM_TTL seconds. (b) Attendance replays are compared with what the
+server holds for that class and day: identical values resolve automatically, a different state recorded meanwhile is parked as a conflict instead
+of failing or silently overwriting.
 """
 from sqlite_ops import retry_on_lock
 import datetime
@@ -39,6 +45,8 @@ SCORE_PATH = re.compile(r"^/api/scores/(\d+)/(\d+)/row$")
 ROLL_CALL_PATH = re.compile(r"^/my-class/(\d+)/roll-call$")
 SCORE_FIELDS = ("ca1", "ca2", "ca3", "exam")
 MAX_STORED_BODY = 20000
+CLAIM_TTL = 60                                   # seconds a 'processing' claim is honoured before another request may take it over
+ATTENDANCE_STATUSES = ("present", "absent", "late", "excused")
 
 _hooks = {}
 _pw_fail = {}          # user id -> [attempt times]; slows down password guessing on the offline-unlock endpoint
@@ -57,11 +65,49 @@ def user_fingerprint():
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
+def attendance_version(state):
+    """Short fingerprint of one class-day's attendance ({student_id: status}). The roll-call form carries it as 'base_version', so a replayed
+    correction can tell whether somebody changed that day's attendance after the device last saw it. '' = nothing recorded."""
+    items = sorted((int(k), str(v)) for k, v in (state or {}).items())
+    if not items:
+        return ""
+    return hashlib.sha256("|".join(f"{k}:{v}" for k, v in items).encode()).hexdigest()[:16]
+
+
+def _claim_change(conn, school_id, cid, ch, row):
+    """Atomically take the right to run this change id. True = this request owns it."""
+    marker = json.dumps({"claimed_at": time.time()})
+    if row is None:
+        entity, key = _entity_of(request.path)
+        cur = conn.execute(
+            "INSERT INTO sync_changes (change_id, school_id, tenant_id, user_id, device_id, method, path, entity, entity_key, base_version, captured_at, state, status_code, response_body, attempts) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,'processing',NULL,?,0) ON CONFLICT(school_id, change_id) DO NOTHING",
+            (cid, school_id, session.get("tenant_id"), session.get("user_id"), ch["device"], request.method, request.path, entity, key, ch["base"], ch["captured_at"], marker))
+        conn.commit()
+        return cur.rowcount == 1
+    if row["state"] == "failed":
+        cur = conn.execute("UPDATE sync_changes SET state='processing', response_body=? WHERE id=? AND state='failed'", (marker, row["id"]))
+        conn.commit()
+        return cur.rowcount == 1
+    if row["state"] == "processing":
+        try:
+            at = float((json.loads(row["response_body"] or "{}")).get("claimed_at", 0))
+        except (ValueError, TypeError, AttributeError):
+            at = 0.0
+        if time.time() - at < CLAIM_TTL:
+            return False                                           # somebody is running it right now
+        cur = conn.execute("UPDATE sync_changes SET response_body=? WHERE id=? AND state='processing' AND response_body=?", (marker, row["id"], row["response_body"]))
+        conn.commit()
+        return cur.rowcount == 1                                   # its request died: exactly one taker wins
+    return True
+
+
 def init_offline_sync(app, *, login_required, current_term, get_csrf_token, compute_total, grade_for, student_full_name=None):
     """Wire the blueprint and the request hooks into the Flask app (called once from app.py)."""
     _hooks.update(login_required=login_required, current_term=current_term, get_csrf_token=get_csrf_token,
                   compute_total=compute_total, grade_for=grade_for, student_full_name=student_full_name)
     _register_routes()
+    app.jinja_env.globals["sh_attendance_version"] = attendance_version
     app.register_blueprint(sync_bp)
     app.before_request(_sync_before)
     app.after_request(_sync_after)
@@ -87,6 +133,12 @@ def _sync_before():
         g.sync_change = {"id": cid, "device": (request.headers.get("X-Device-Id") or "")[:64],
                          "captured_at": (request.headers.get("X-Captured-At") or "")[:40],
                          "base": request.headers.get("X-Base-Version"), "replay": request.headers.get("X-Offline-Replay") == "1"}
+        if not _claim_change(conn, school_id, cid, g.sync_change, row):
+            g.sync_change = None                                   # not ours: nothing to record, nothing to run
+            resp = jsonify({"ok": False, "processing": True, "error": "This change is already being processed. Try again in a moment."})
+            resp.status_code = 503
+            resp.headers["Retry-After"] = "3"
+            return resp
         if not g.sync_change["replay"]:
             return None
         m = SCORE_PATH.match(request.path)
@@ -94,7 +146,8 @@ def _sync_before():
             return _check_score_conflict(conn, int(m.group(1)), int(m.group(2)))
         m = ROLL_CALL_PATH.match(request.path)
         if m:
-            return _check_stale_attendance(conn, int(m.group(1)))
+            stale = _check_stale_attendance(conn, int(m.group(1)))
+            return stale if stale is not None else _check_attendance_conflict(conn, int(m.group(1)))
     finally:
         conn.close()
     return None
@@ -280,6 +333,58 @@ def _check_stale_attendance(conn, class_id):
     out = {"ok": False, "conflict": True, "conflict_id": cid,
            "error": "This attendance was taken on an earlier day. An administrator must review it."}
     _record_change(conn, "conflict", 409, out, "attendance", f"attendance:{class_id}:{cap_day}")
+    conn.commit()
+    return jsonify(out), 409
+
+
+def _attendance_summary(state):
+    counts = {}
+    for v in state.values():
+        counts[v] = counts.get(v, 0) + 1
+    return ", ".join(f"{n} {k}" for k, n in sorted(counts.items())) or "nothing recorded"
+
+
+def _check_attendance_conflict(conn, class_id):
+    """Replayed roll call. Normal case (nothing recorded for this class today, or the device saw the latest state): the real route runs.
+    Otherwise compare with what the server holds: identical values resolve automatically; a different state recorded meanwhile (another
+    device, a correction) is parked as a conflict - never silently overwritten and never lost."""
+    school_id = session.get("school_id")
+    term = _hooks["current_term"](conn)
+    if not term:
+        return None
+    today = v63_core.school_today(conn, school_id)
+    rows = conn.execute("SELECT student_id, detail_status, status FROM attendance_records WHERE class_id=? AND term_id=? AND date=?",
+                        (class_id, term["id"], today)).fetchall()
+    if not rows:
+        return None
+    server_state = {r["student_id"]: (r["detail_status"] or r["status"]) for r in rows}
+    server_ver = attendance_version(server_state)
+    correcting = request.form.get("mode") == "correct"
+    base = request.form.get("base_version")
+    if correcting and (base is None or base == server_ver):
+        return None                      # an older queued entry without a version, or the device saw the latest state: the normal route applies it
+    students = conn.execute("SELECT id FROM students WHERE class_id=? AND is_active=1", (class_id,)).fetchall()
+    incoming = {}
+    for st in students:
+        raw = request.form.get(f"status_{st['id']}")
+        incoming[st["id"]] = raw if raw in ATTENDANCE_STATUSES else "present"
+    key = f"attendance:{class_id}:{today}"
+    if incoming and all(server_state.get(sid) == d for sid, d in incoming.items()):
+        out = {"ok": True, "noop": True, "auto_resolved": True, "messages": ["Attendance already recorded with the same values."], "location": request.path}
+        _record_change(conn, "applied", 200, out, "attendance", key)
+        log_audit(conn, session.get("role"), session.get("name"), "offline_conflict_auto_resolved", f"{key}: same values on both sides", school_id=school_id)
+        conn.commit()
+        return jsonify(out)
+    form = {k: v for k, v in request.form.items() if k != "csrf_token"}
+    cid = _park_conflict(conn, kind="attendance_conflict", entity_key=key,
+                         client_payload={"form": form, "captured_at": g.sync_change["captured_at"], "class_id": class_id, "date": today,
+                                         "base_version": base or "", "summary": _attendance_summary(incoming)},
+                         server_payload={"state": {str(k): v for k, v in server_state.items()}, "version": server_ver, "date": today,
+                                         "class_id": class_id, "summary": _attendance_summary(server_state)},
+                         reason="Attendance for this class and day was recorded or changed by someone else while this device was offline")
+    out = {"ok": False, "conflict": True, "conflict_id": cid,
+           "error": "Attendance for this class was recorded by someone else while you were offline. Review it in the Sync Center."}
+    _record_change(conn, "conflict", 409, out, "attendance", key)
     conn.commit()
     return jsonify(out), 409
 
@@ -504,9 +609,9 @@ def _may_resolve(conn, c):
 def _resolve_one(conn, c, choice):
     note = ""
     if choice == "apply_offline":
-        if c["kind"] != "score":
-            return False, "Only score conflicts can be applied; review attendance manually, then dismiss."
-        ok, note = _apply_score(conn, c)
+        if c["kind"] not in ("score", "attendance_conflict"):
+            return False, "Only score and attendance conflicts can be applied; review this one manually, then dismiss."
+        ok, note = (_apply_score(conn, c) if c["kind"] == "score" else _apply_attendance(conn, c))
         if not ok:
             return False, note
     conn.execute("UPDATE sync_conflicts SET resolved=1, resolved_at=?, resolution=?, resolved_by=? WHERE id=?",
@@ -514,6 +619,32 @@ def _resolve_one(conn, c, choice):
     log_audit(conn, session.get("role"), session.get("name"), "offline_conflict_resolved",
               f"{c['kind']} {c['entity_key']}: {choice}. {note}", school_id=session.get("school_id"))
     return True, note
+
+
+def _apply_attendance(conn, c):
+    """The person chose the roll call typed offline: it is applied through the real roll-call route as a CORRECTION (reason recorded, per-student
+    audit with the previous status), and only while it is still the same school day - the server-date-only attendance rule is never bypassed."""
+    payload = json.loads(c["client_payload"] or "{}")
+    school_id = session.get("school_id")
+    term = _hooks["current_term"](conn)
+    if not term or payload.get("date") != v63_core.school_today(conn, school_id):
+        return False, "That day has passed. Attendance can only be corrected on the current date; keep the server version or dismiss."
+    class_id = payload.get("class_id")
+    form = {k: v for k, v in (payload.get("form") or {}).items() if k not in ("csrf_token", "base_version", "date")}
+    form["mode"] = "correct"
+    form["correction_reason"] = (form.get("correction_reason") or f"Approved after offline conflict #{c['id']}")[:300]
+    form["csrf_token"] = session.get("_csrf_token", "")
+    with current_app.test_client() as client:
+        with client.session_transaction() as s:
+            s.update(dict(session))
+        client.post(f"/my-class/{class_id}/roll-call", data=form, headers={"X-CSRF-Token": session.get("_csrf_token", "")})
+    rows = conn.execute("SELECT student_id, detail_status, status FROM attendance_records WHERE class_id=? AND term_id=? AND date=?",
+                        (class_id, term["id"], payload.get("date"))).fetchall()
+    now_state = {r["student_id"]: (r["detail_status"] or r["status"]) for r in rows}
+    wanted = {int(k.split("_", 1)[1]): (v if v in ATTENDANCE_STATUSES else "present") for k, v in form.items() if k.startswith("status_") and k.split("_", 1)[1].isdigit()}
+    if not wanted or any(now_state.get(sid) != d for sid, d in wanted.items()):
+        return False, "The attendance could not be applied (you may not be allowed to correct this class). Keep the server version or dismiss."
+    return True, "Offline attendance applied as a correction."
 
 
 def _apply_score(conn, c):
