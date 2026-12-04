@@ -6,7 +6,7 @@
   if (!window.SHOffline) return;
   var core = SHOffline.boot();
   window.shOffline = core;
-  var OFFLINE_VERSION = "v117";            // bump when the set of prepared pages changes: everyone prepares once more after an upgrade
+  var OFFLINE_VERSION = "v151";            // bump when the set of prepared pages changes: everyone prepares once more after an upgrade
   var REFRESH_MS = 60 * 60 * 1000;         // V117: the prepared pages are refreshed in the background whenever they are older than this and the school server is reachable
   var meta = document.querySelector('meta[name="sh-user"]');
   var fingerprint = meta ? meta.getAttribute("content") : "";
@@ -30,9 +30,49 @@
     if (!("serviceWorker" in navigator)) return;
     navigator.serviceWorker.ready.then(function (reg) { if (reg.active) reg.active.postMessage(msg); }).catch(function () {});
   }
-  if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("/service-worker.js", { scope: "/" }).catch(function () {});
+  /* V151: an updated worker waits in the background and NEVER takes over by itself. The person gets a small, dismissible note; "Update now" is the
+     only thing that activates it (and reloads once). Waiting records live in IndexedDB, which an update never touches. */
+  var updateAsked = false;
+  function showUpdateNote(reg) {
+    if (document.getElementById("shUpdateNote") || !reg.waiting) return;
+    var d = document.createElement("div"); d.id = "shUpdateNote"; d.className = "sh-offline-toast no-print"; d.setAttribute("role", "status");
+    d.style.cssText = "display:flex;gap:10px;align-items:center;flex-wrap:wrap";
+    var t = document.createElement("span"); t.textContent = "A new version of My School Hub is ready.";
+    var go = document.createElement("button"); go.type = "button"; go.className = "btn btn-sm btn-primary"; go.textContent = "Update now";
+    var later = document.createElement("button"); later.type = "button"; later.className = "btn btn-sm btn-outline-secondary"; later.textContent = "Later";
+    go.onclick = function () { updateAsked = true; go.disabled = true; if (reg.waiting) reg.waiting.postMessage({ type: "SKIP_WAITING" }); };
+    later.onclick = function () { d.remove(); };
+    d.appendChild(t); d.appendChild(go); d.appendChild(later); document.body.appendChild(d);
   }
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/service-worker.js", { scope: "/" }).then(function (reg) {
+      if (reg.waiting && navigator.serviceWorker.controller) showUpdateNote(reg);
+      reg.addEventListener("updatefound", function () {
+        var w = reg.installing; if (!w) return;
+        w.addEventListener("statechange", function () { if (w.state === "installed" && navigator.serviceWorker.controller) showUpdateNote(reg); });
+      });
+      setInterval(function () { try { reg.update(); } catch (e) {} }, 60 * 60 * 1000);          // look for a new version hourly while the page stays open
+    }).catch(function () {});
+    navigator.serviceWorker.addEventListener("controllerchange", function () {
+      if (!updateAsked) return;                                                                    // only reload because the person asked: no surprise reloads, no loops
+      updateAsked = false; location.reload();
+    });
+  }
+
+  /* ---------- Background Sync (where the browser has it) + the always-available fallback ----------
+     After something is queued, ask the browser to wake the service worker when the connection is back, even if this page is closed.
+     Browsers without it (Safari, Firefox, some WebViews) simply never get that wake-up: the engine syncs on page start, on reconnect, when the page
+     comes back to the foreground and on a timer, so nothing depends on Background Sync. */
+  function registerBackgroundSync() {
+    if (!("serviceWorker" in navigator)) return Promise.resolve(false);
+    return navigator.serviceWorker.ready.then(function (reg) {
+      var tasks = [];
+      if (reg.sync && reg.sync.register) tasks.push(reg.sync.register("sh-sync").then(function () { return true; }));
+      if (reg.periodicSync && reg.periodicSync.register) tasks.push(reg.periodicSync.register("sh-sync-periodic", { minInterval: 12 * 60 * 60 * 1000 }).then(function () { return true; }, function () { return false; }));
+      return Promise.all(tasks).then(function (r) { return r.indexOf(true) >= 0; });
+    }).catch(function () { return false; });
+  }
+  core.on("queued", function () { registerBackgroundSync(); });
 
   /* ---------- connection indicator in the header: green Online / red Offline ---------- */
   var prep = { state: "idle", done: 0, total: 0 };       // idle | working | ready | unsupported
@@ -81,6 +121,7 @@
       d.querySelector(".go").onclick = go; inp.addEventListener("keydown", function (e) { if (e.key === "Enter") go(); });
     });
   }
+  core.on("duplicate", function () { toast("This is already saved on this device and waiting to be sent."); });
   core.on("status", function (s) { if (s.needsLogin && s.online) promptServerLogin(); });
   core.on("status", render);
 
@@ -94,8 +135,20 @@
   }
   window.addEventListener("online", connectionTick);
   window.addEventListener("offline", function () { wasOffline = true; core.checkConnection(); });
-  setInterval(connectionTick, 10000);
+  window.addEventListener("focus", connectionTick);
+  window.addEventListener("pageshow", function (ev) { if (ev.persisted) connectionTick(); });          // back/forward cache restore
   document.addEventListener("visibilitychange", function () { if (!document.hidden) connectionTick(); });
+  /* V151: the periodic check slows down while the server stays unreachable (10s, 20s ... up to 2 min) and has a little jitter, so a whole school of
+     phones coming back together does not hit the server in the same second. Any of the events above checks at once. */
+  var tickDelay = 10000;
+  function tickLoop() {
+    var hidden = document.hidden;
+    (hidden ? Promise.resolve() : connectionTick()).catch(function () {}).then(function () {
+      tickDelay = core.state().online ? 10000 : Math.min(tickDelay * 2, 120000);
+      setTimeout(tickLoop, Math.round(tickDelay * (0.85 + 0.3 * Math.random())));
+    });
+  }
+  setTimeout(tickLoop, 10000);
 
   /* ---------- offline gate: access only for a limited time after the last online sign-in check ---------- */
   function gate() {
@@ -122,10 +175,12 @@
     if (action.origin !== location.origin || !core.canQueuePath(action.pathname)) return; // login, billing, etc. need the server
     if (form.__shChecked) { form.__shChecked = false; return; }                           // second pass: the server answered, submit normally
     ev.preventDefault(); ev.stopImmediatePropagation();
+    if (form.__shBusy) return;                                                            // V151: a second tap while the first is being handled does nothing
+    form.__shBusy = true; setTimeout(function () { form.__shBusy = false; }, 4000);
     var submitter = ev.submitter;
     /* Never trust "the browser says online": confirm the school server answers right now, otherwise keep the data on this device. */
     (navigator.onLine === false ? Promise.resolve(false) : core.checkConnection()).then(function (up) {
-      if (up) { form.__shChecked = true; if (form.requestSubmit) form.requestSubmit(submitter || undefined); else form.submit(); return; }
+      if (up) { form.__shBusy = false; form.__shChecked = true; if (form.requestSubmit) form.requestSubmit(submitter || undefined); else form.submit(); return; }
       var fd = new FormData(form), fields = [], files = [], jobs = [];
       fd.forEach(function (v, k) {
         if (v instanceof File) { if (v.size) jobs.push(v.arrayBuffer().then(function (buf) { files.push({ field: k, name: v.name, type: v.type, buffer: buf }); })); }
@@ -137,6 +192,7 @@
           entityKey: /\/roll-call$/.test(action.pathname) ? "attendance:" + action.pathname : "" });
       }).then(function () {
         toast("Saved on this device. It will be sent automatically when the connection returns.");
+        form.__shBusy = false;
       });
     }).catch(function (err) { toast(err && err.message ? err.message : "This could not be saved offline."); });
   }, true);
@@ -248,7 +304,12 @@
 
   /* ---------- offline preparation: ONCE per person per device, silently, right after their first online sign-in ---------- */
   var swMsg = null;
-  if ("serviceWorker" in navigator) navigator.serviceWorker.addEventListener("message", function (ev) { if (swMsg) swMsg(ev.data || {}); });
+  if ("serviceWorker" in navigator) navigator.serviceWorker.addEventListener("message", function (ev) {
+    var m = ev.data || {};
+    if (m.type === "SYNC_RESULT") { core.init().then(render); return; }                    // the background worker sent changes: reload counters and last-sync time
+    if (m.type === "STORAGE_LOW") { toast("This device is running low on storage. Free some space so offline pages and waiting changes can be kept."); return; }
+    if (swMsg) swMsg(m);
+  });
   function menuUrls() {
     var urls = {}; urls[location.pathname + location.search] = 1; urls["/dashboard"] = 1; urls["/sync"] = 1;
     document.querySelectorAll("a.nav-item[href], .mobile-tabs a[href], .app-sidebar a[href]").forEach(function (a) {
@@ -315,7 +376,8 @@
   function afterUnlocked() {
     swSend({ type: "SET_USER", fingerprint: fingerprint });
     core.seedScoreVersions(false);
-    if (core.state().pending) core.syncNow();
+    core.requestPersist();                                                                  // ask the browser to keep this device's data even when storage is tight
+    if (core.state().pending) { core.syncNow(); registerBackgroundSync(); }
     maybePrepare(false);                                       // first time for this person on this device, after an upgrade, or when the saved pages are getting old
   }
 
