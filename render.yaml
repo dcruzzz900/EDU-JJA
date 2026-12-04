@@ -6,7 +6,7 @@ services:
     name: school-result-system-staging
     runtime: python
     plan: starter
-    buildCommand: pip install -r requirements.txt && (playwright install --with-deps chromium || playwright install chromium || true)
+    buildCommand: python scripts/check_deploy_imports.py && pip install -r requirements.txt && (playwright install --with-deps chromium || playwright install chromium || true)
     startCommand: gunicorn app:app --workers 1 --threads 8 --timeout 120 --max-requests 2000 --max-requests-jitter 200 --bind 0.0.0.0:$PORT
     healthCheckPath: /healthz
     autoDeploy: false
@@ -49,3 +49,23 @@ services:
         value: staging
       - key: STORAGE_LOCAL_FALLBACK
         value: "0"
+      # Automated SQLite backups (backup_service.py). Credentials are entered in the Render dashboard, never in this file.
+      # Use a SEPARATE R2 bucket (or at least a separate token) from the file-uploads bucket above.
+      - key: BACKUP_SCHEDULER
+        value: "1"
+      - key: BACKUP_DAILY_AT
+        value: "02:00"          # UTC (03:00 in Nigeria)
+      - key: BACKUP_DAILY_KEEP
+        value: "30"
+      - key: BACKUP_MONTHLY_KEEP
+        value: "12"
+      - key: BACKUP_R2_ACCOUNT_ID
+        sync: false
+      - key: BACKUP_R2_ACCESS_KEY_ID
+        sync: false
+      - key: BACKUP_R2_SECRET_ACCESS_KEY
+        sync: false
+      - key: BACKUP_R2_BUCKET
+        sync: false
+      - key: BACKUP_R2_PREFIX
+        value: db-backups/
