@@ -63,3 +63,21 @@ Follow `docs/R2_STORAGE.md` for the Cloudflare R2 cut-over. Neon remains a separ
 The service refuses to start unless `/var/data` is a real, writable, mounted disk, so `school.db` and uploads can never
 silently land on temporary storage. See [PERSISTENT_DISK.md](PERSISTENT_DISK.md) for the fresh-database procedure,
 verification commands and troubleshooting.
+
+## Automated backups and recovery (v150j)
+
+Daily verified SQLite backups, off-site copies on Cloudflare R2, a Super Admin dashboard and safe restore are described in
+[BACKUP_AND_RECOVERY.md](BACKUP_AND_RECOVERY.md). Add the `BACKUP_R2_*` environment variables (see `BACKUP_ENV.example`) and keep
+`--workers 1` in the start command.
+
+## Pre-build file check (`ModuleNotFoundError` at boot)
+
+`render.yaml` runs `python scripts/check_deploy_imports.py` before `pip install`. It walks every `import` reachable from `app.py` and fails
+the **build** (not the running service) if a project module such as `backup_restore.py` is missing from the uploaded/committed files,
+printing the missing file and the line that needs it. It uses only the standard library and never touches the database.
+If you configured the build command by hand in the Render dashboard instead of the blueprint, add it in front of `pip install`:
+
+    python scripts/check_deploy_imports.py && pip install -r requirements.txt
+
+A failing check means the deployed repository is incomplete: add the named file(s) (all backup files are `backup_service.py`,
+`backup_restore.py`, `backup_scheduler.py`, `backup_routes.py`, plus `local_backup.py`/`backup_db.py`), commit and redeploy.
