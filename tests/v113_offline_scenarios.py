@@ -190,9 +190,16 @@ dup = FT.post(RC, data={**form, "csrf_token": csrf(FT)}, headers={"X-CSRF-Token"
 check("replaying that form again is a duplicate answered from the record", dup.headers.get("X-Sync-Duplicate") == "1" and dup.status_code == 200 and dup.json["ok"])
 n_after = one("SELECT COUNT(*) FROM attendance_records")
 check("the duplicate recorded nothing more", n_after == one("SELECT COUNT(*) FROM attendance_records") and n_after > n_before)
-rej = FT.post(RC, data={**form, "csrf_token": csrf(FT)}, headers={"X-CSRF-Token": csrf(FT), "X-Change-Id": "chg-hhhh-0012", "X-Offline-Replay": "1", "X-Captured-At": now})
-check("a form the route rejects ('already recorded today') comes back as 422 with the route's own message, so the device shows WHY", rej.status_code == 422 and not rej.json["ok"] and "already been recorded" in rej.json["error"] and rej.headers.get("X-Sync-Ack") == "chg-hhhh-0012", rej.get_data(as_text=True)[:200])
-check("...and is recorded as failed, not applied", one("SELECT state FROM sync_changes WHERE change_id='chg-hhhh-0012'") == "failed")
+# V151: a roll call that arrives when attendance already exists is no longer a hard failure. Identical values (a second device taking the same
+# roll call) resolve automatically; a different state recorded meanwhile is parked as a conflict (tests/v151_sync_scenarios.py covers that).
+same = FT.post(RC, data={**form, "csrf_token": csrf(FT)}, headers={"X-CSRF-Token": csrf(FT), "X-Change-Id": "chg-hhhh-0012", "X-Offline-Replay": "1", "X-Captured-At": now})
+check("V151: the same roll call arriving again from a second device (identical values) resolves automatically (200, nothing duplicated)", same.status_code == 200 and same.json["ok"] and same.json.get("auto_resolved") and same.headers.get("X-Sync-Ack") == "chg-hhhh-0012", same.get_data(as_text=True)[:200])
+check("...and is recorded as applied", one("SELECT state FROM sync_changes WHERE change_id='chg-hhhh-0012'") == "applied")
+import offline_sync as _OS
+_cx = get_db(); _rows = _cx.execute("SELECT student_id, detail_status, status FROM attendance_records WHERE class_id=? AND date=(SELECT MAX(date) FROM attendance_records WHERE class_id=?)", (ft_class, ft_class)).fetchall(); _ver = _OS.attendance_version({r[0]: (r[1] or r[2]) for r in _rows}); _cx.close()
+rej = FT.post(RC, data={**form, "mode": "correct", "base_version": _ver, "csrf_token": csrf(FT)}, headers={"X-CSRF-Token": csrf(FT), "X-Change-Id": "chg-hhhh-0013", "X-Offline-Replay": "1", "X-Captured-At": now})
+check("a form the route still rejects (a correction with no reason) comes back as 422 with the route's own message, so the device shows WHY", rej.status_code == 422 and not rej.json["ok"] and "reason" in rej.json["error"] and rej.headers.get("X-Sync-Ack") == "chg-hhhh-0013", rej.get_data(as_text=True)[:200])
+check("...and is recorded as failed, not applied", one("SELECT state FROM sync_changes WHERE change_id='chg-hhhh-0013'") == "failed")
 check("replay flash messages do not leak into the next page the user opens", "already been recorded" not in html(FT.get("/dashboard")))
 
 print("=== 10) isolation between schools ===")

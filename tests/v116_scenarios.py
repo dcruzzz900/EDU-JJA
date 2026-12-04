@@ -25,7 +25,7 @@ check("login is still never cached as a person's page", re.search(r"NEVER_CACHE 
 check("people's cached pages are named by format, not worker version (update must not wipe them)", "PAGES_VERSION = 'v114'" in sw and "'sh-pages-' + PAGES_VERSION" in sw)
 check("sign-out cancels the silent page download", "prepCtl.abort()" in sw and "sig.aborted" in sw)
 check("unified-login.js is pre-cached", "/static/js/offline/unified-login.js" in sw)
-check("everyone re-prepares once after this upgrade", 'OFFLINE_VERSION = "v117"' in rd("static/js/offline/offline-ui.js"))
+check("everyone re-prepares once after this upgrade (V151 bumped it: start URL, images and API reads are now prepared too)", re.search(r'OFFLINE_VERSION = "v(117|1[2-9]\d)"', rd("static/js/offline/offline-ui.js")) is not None)
 print("=== unified-login.js ===")
 js = rd("static/js/offline/unified-login.js")
 check("never writes the password to persistent storage", "localStorage" not in js and "setItem" not in js)
