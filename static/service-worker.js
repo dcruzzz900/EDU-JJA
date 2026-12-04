@@ -10,7 +10,17 @@
    - writes are NOT handled here: the page scripts keep a queue in IndexedDB (encrypted per person) and replay it.
    Never cached as a person's page: /api/, /login, /logout, /platform (Super Admin stays online-only). The login page is kept
    separately as an ANONYMOUS copy (fetched without cookies, so it holds no session, flash message or person's data). */
-const VERSION = 'v117';
+/* V151 notes (additive; everything above still holds):
+   - the cache version is stamped by the server from the static files themselves (see app.py), so a changed file always means a new worker;
+   - an UPDATE waits: the new worker installs in the background and only takes over when the person agrees (SKIP_WAITING) or every tab is closed -
+     it never swaps itself under an open page. Updates never touch IndexedDB (waiting records) or the people's page caches;
+   - Background Sync / periodic sync run the SAME sync engine the pages use (offline-core.js), guarded by the same IndexedDB lease, so a change
+     can never be sent twice; where Background Sync does not exist the pages sync on start, reconnect, focus and on a timer;
+   - page caches are capped and evicted oldest-first when storage runs low; a read-only allow-list of JSON/image requests is cached per person,
+     encrypted, with the same tenant tag check as pages. */
+const BUILD = '__SH_BUILD__';                                              // replaced by the Flask route; a plain copy of this file runs as 'dev'
+const VERSION = /^__/.test(BUILD) ? 'dev' : BUILD;
+try { importScripts('/static/js/offline/offline-core.js'); } catch (e) { /* engine unavailable: Background Sync is skipped, pages still sync */ }
 const STATIC_CACHE = 'sh-static-' + VERSION;
 // People's cached pages are named by the page-cache FORMAT, not by the worker version: a worker update (new CSS/JS) must never throw
 // away the pages a person already has for offline use. Change PAGES_VERSION only if the stored format changes.
@@ -20,6 +30,10 @@ const LOGIN_PATH = '/login';
 const META_CACHE = 'sh-meta';
 const USER_KEY = '/__sh_active_user';
 const NAV_TIMEOUT_MS = 4000;
+const PAGE_MAX = 700;                                                       // cached pages / images / API answers per person (oldest are evicted first)
+const API_READ = /^\/api\/(dashboard\/analytics|preferences)$/;              // read-only JSON that may be kept per person (never anything that writes)
+const TENANT_IMAGE = /^\/(school-logo|staff\/\d+\/photo|students\/\d+\/photo)$/;
+const SYNC_TAG = 'sh-sync';
 const SHELL = [
   '/offline', '/manifest.json',
   '/static/icons/icon-192.png?v=3', '/static/icons/icon-512.png?v=3',
@@ -87,7 +101,7 @@ self.addEventListener('install', (event) => {
   event.waitUntil((async () => {
     const cache = await caches.open(STATIC_CACHE);
     await Promise.all(SHELL.map(async (u) => {                // one missing file must not fail the whole install
-      try { const res = await fetch(new Request(u, { credentials: 'same-origin' })); if (res && res.ok) await cache.put(u, res); } catch (e) { /* filled in later */ }
+      try { const res = await fetch(new Request(u, { credentials: 'same-origin', cache: 'reload' })); if (res && res.ok) await cache.put(u, res); } catch (e) { /* filled in later */ }
     }));
     // V117: ALL static files, not just the short list above, so a page that was never opened still has its CSS / JS / charts offline.
     // (Static files hold no school data. Failures are ignored: a file that could not be fetched now is cached the first time it is used.)
@@ -96,13 +110,13 @@ self.addEventListener('install', (event) => {
       const files = m.ok ? ((await m.json()).files || []) : [];
       for (let i = 0; i < files.length; i += 8) {
         await Promise.all(files.slice(i, i + 8).map(async (u) => {
-          try { if (await cache.match(u)) return; const r = await fetchT(new Request(u, { credentials: 'same-origin' }), 10000); if (r && r.ok) await cache.put(u, r); } catch (e) { /* filled in later */ }
+          try { if (await cache.match(u)) return; const r = await fetchT(new Request(u, { credentials: 'same-origin', cache: 'reload' }), 10000); if (r && r.ok) await cache.put(u, r); } catch (e) { /* filled in later */ }
         }));
       }
     } catch (e) { /* offline during install: the short list above and runtime caching still apply */ }
     EXTERNAL.forEach((u) => { fetchAsset(u, cache).catch(() => {}); });     // third-party files (and the font files named in the font stylesheet) in the background
     await refreshLoginShell(true);
-    await self.skipWaiting();
+    if (!self.registration.active) await self.skipWaiting();            // first install takes over at once; an UPDATE waits for the person (or for every tab to close)
   })());
 });
 
@@ -155,9 +169,29 @@ async function unseal(res, key) {
   const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: u.slice(0, 12) }, key, u.slice(12));
   return new Response(pt, { status: 200, headers: { 'Content-Type': res.headers.get('X-SH-CT') || 'text/html; charset=utf-8', 'X-SH-Offline': '1' } });
 }
-async function putPage(fp, key, path, res) { await (await caches.open(PAGE_PREFIX + fp)).put(path, await seal(res, key)); }
+/* '/?source=pwa' (the installed app's start URL) and '/' are the same page: tracking-only parameters are not part of the cache key */
+function canon(path) {
+  try { const u = new URL(path, self.location.origin); ['source', 'utm_source', 'utm_medium', 'utm_campaign'].forEach((k) => u.searchParams.delete(k)); return u.pathname + u.search; } catch (e) { return path; }
+}
+const isQuota = (e) => !!e && (e.name === 'QuotaExceededError' || /quota/i.test(String(e.message || e)));
+async function evictOldest(name, n) {                                          // Cache keys() are in write order: the first ones are the oldest
+  try { const c = await caches.open(name), keys = await c.keys(); await Promise.all(keys.slice(0, n).map((k) => c.delete(k))); } catch (e) { /* nothing to evict */ }
+}
+async function putPage(fp, key, path, res) {
+  const name = PAGE_PREFIX + fp, sealed = await seal(res, key), k = canon(path);
+  let cache = await caches.open(name);
+  try { await cache.put(k, sealed.clone()); }
+  catch (e) {
+    if (!isQuota(e)) throw e;
+    await evictOldest(name, 40);                                               // storage is full: drop this person's oldest copies and try once more
+    try { await cache.put(k, sealed.clone()); } catch (e2) { await broadcast({ type: 'STORAGE_LOW' }); return false; }
+  }
+  const keys = await cache.keys();                                             // cap
+  if (keys.length > PAGE_MAX) await Promise.all(keys.slice(0, keys.length - PAGE_MAX).map((x) => cache.delete(x)));
+  return true;
+}
 async function getPage(fp, key, path) {
-  const hit = await (await caches.open(PAGE_PREFIX + fp)).match(path);
+  const hit = await (await caches.open(PAGE_PREFIX + fp)).match(canon(path));
   if (!hit) return null;
   try { return await unseal(hit, key); } catch (e) { return null; }
 }
@@ -175,6 +209,16 @@ self.addEventListener('message', (event) => {
     else if (d.type === 'PURGE_USER' && d.fingerprint) {                                        // "remove this person from this device"
       await caches.delete(PAGE_PREFIX + d.fingerprint);
       if ((await activeUser()) === d.fingerprint) await setActiveUser('');
+    } else if (d.type === 'SKIP_WAITING') {                                                     // the person agreed to the update ("Update now")
+      await self.skipWaiting();
+    } else if (d.type === 'SYNC_NOW') {                                                         // a page asks the worker to send the waiting changes
+      const result = await drainQueue('page');
+      if (event.ports && event.ports[0]) event.ports[0].postMessage({ ok: true, result });
+      return;
+    } else if (d.type === 'CACHE_STATS') {
+      const stats = await cacheStats();
+      if (event.ports && event.ports[0]) event.ports[0].postMessage({ ok: true, version: VERSION, stats });
+      return;
     } else if (d.type === 'PREPARE' && Array.isArray(d.urls)) {
       if (event.ports && event.ports[0]) event.ports[0].postMessage({ ok: true });
       await prepare(d.urls, d.fingerprint || '');
@@ -245,6 +289,58 @@ async function prepare(seed, fp) {
   await broadcast({ type: 'PREPARE_DONE', cached, failed, assets: list.length });
 }
 
+/* ---- Background Sync: send the waiting changes even when no page is open ----
+   Uses the page engine itself (offline-core.js, imported above) against the same IndexedDB queue. The engine's lease guarantees one sender at a time
+   (a page and this worker can never send the same change together) and the server's change-id idempotency covers a reply that gets lost. */
+async function drainQueue(reason) {
+  if (!self.SHOffline || !self.indexedDB) return { ok: false, reason: 'no-engine' };
+  const store = self.SHOffline.idbStore(self.indexedDB);
+  const cr = self.SHOffline.makeCrypto(self.crypto && self.crypto.subtle ? self.crypto.subtle : null, store);
+  const core = self.SHOffline.createCore({ store, crypto: cr, fetch: (u, i) => self.fetch(u, i), FormData: self.FormData, Blob: self.Blob, AbortController: self.AbortController, navigator: self.navigator });
+  await core.init();
+  const st = await core.syncNow();
+  const info = { ok: true, reason, status: st.status, online: st.online, pending: st.pending, failed: st.failed, conflicts: st.conflicts, synced: st.synced, needsLogin: !!st.needsLogin, locked: !!st.locked, otherContext: !!st.otherContext };
+  await broadcast(Object.assign({ type: 'SYNC_RESULT' }, info));
+  return info;
+}
+self.addEventListener('sync', (event) => {
+  if (event.tag !== SYNC_TAG) return;
+  event.waitUntil((async () => {
+    const r = await drainQueue('background-sync');
+    // Anything the worker cannot do now but could do later (no connection, server busy) makes the browser retry with ITS back-off.
+    // Needing a password, or waiting for an administrator, is not something a retry fixes: finish quietly - the page handles it when opened.
+    if (r.ok && !r.needsLogin && !r.locked && !r.otherContext && (!r.online || (r.pending > 0 && r.failed === 0 && r.conflicts === 0 && r.status === 'failed'))) {
+      if (!event.lastChance) throw new Error('retry later');
+    }
+  })());
+});
+self.addEventListener('periodicsync', (event) => {                                              // installed PWAs on Chrome: an occasional safety net
+  if (event.tag === SYNC_TAG + '-periodic') event.waitUntil(drainQueue('periodic-sync').catch(() => {}));
+});
+async function cacheStats() {
+  const out = { caches: {}, estimate: null };
+  try { for (const k of await caches.keys()) { if (k.startsWith('sh-')) out.caches[k.startsWith(PAGE_PREFIX) ? 'pages:' + k.slice(PAGE_PREFIX.length, PAGE_PREFIX.length + 6) : k] = (await (await caches.open(k)).keys()).length; } } catch (e) { /* ignore */ }
+  try { if (self.navigator && self.navigator.storage && self.navigator.storage.estimate) out.estimate = await self.navigator.storage.estimate(); } catch (e) { /* ignore */ }
+  return out;
+}
+
+/* read-only JSON and tenant images: network first (short wait), then this person's own encrypted copy; same tenant tag check as pages */
+async function sealedFetch(request, kind) {
+  const url = new URL(request.url), path = url.pathname + url.search;
+  try {
+    const res = await fetchT(request, kind === 'image' ? 8000 : NAV_TIMEOUT_MS);
+    if (res.ok && !res.redirected) {
+      const tag = res.headers.get('X-SH-User'), user = await activeUser();
+      if (tag && user && tag === user) { const key = await unlockedKey(user); if (key) { try { await putPage(user, key, path, res.clone()); } catch (e) { /* quota etc.: ignore */ } } }
+    }
+    return res;
+  } catch (err) {
+    const user = await activeUser(), key = await unlockedKey(user);
+    if (user && key) { const hit = await getPage(user, key, path); if (hit) return hit; }
+    return kind === 'api' ? new Response(JSON.stringify({ ok: false, offline: true }), { status: 503, headers: { 'Content-Type': 'application/json' } }) : new Response('', { status: 504 });
+  }
+}
+
 async function handleNavigation(request) {
   const url = new URL(request.url), path = url.pathname + url.search;
   const cacheable = !NEVER_CACHE.test(url.pathname);
@@ -264,7 +360,11 @@ async function handleNavigation(request) {
     let user = '', key = null;
     if (cacheable) {
       user = await activeUser(); key = await unlockedKey(user);
-      if (user && key) { const page = await getPage(user, key, path); if (page) return page; }
+      if (user && key) {
+        let page = await getPage(user, key, path);
+        if (!page && url.pathname === '/') page = await getPage(user, key, '/dashboard');     // the installed app's start URL opens the dashboard offline
+        if (page) return page;
+      }
     }
     // Nobody is signed in on this device (or the person is on the login page itself): show the ONE login page, which signs in offline
     // when the connection is down. A signed-in person asking for a page that was never saved gets the "not available offline" page.
@@ -279,7 +379,7 @@ async function staleWhileRevalidate(request) {
   let hit = await cache.match(request, { ignoreVary: true });
   const same = new URL(request.url).origin === self.location.origin;
   if (!hit && same) hit = await cache.match(request, { ignoreVary: true, ignoreSearch: true });   // V117: same file, different ?v= cache-buster
-  const net = fetchT(request, same ? 15000 : 3000).then((res) => { if (res && (res.ok || res.type === 'opaque')) cache.put(request, res.clone()); return res; }).catch(() => null);
+  const net = fetchT(request, same ? 15000 : 3000).then((res) => { if (res && (res.ok || res.type === 'opaque')) cache.put(request, res.clone()).catch((e) => { if (isQuota(e)) broadcast({ type: 'STORAGE_LOW' }); }); return res; }).catch(() => null);
   if (hit) return hit;
   const res = await Promise.race([net, new Promise((r) => setTimeout(() => r(null), same ? 15000 : 2500))]);   // never hang a page on a blocked host
   return res || new Response('', { status: 504 });
@@ -292,6 +392,8 @@ self.addEventListener('fetch', (event) => {
   if (req.mode === 'navigate') { event.respondWith(handleNavigation(req)); return; }
   if (url.origin === self.location.origin) {
     if (url.pathname === '/offline' || url.pathname === '/manifest.json' || url.pathname.startsWith('/static/')) event.respondWith(staleWhileRevalidate(req));
+    else if (API_READ.test(url.pathname)) event.respondWith(sealedFetch(req, 'api'));
+    else if (TENANT_IMAGE.test(url.pathname)) event.respondWith(sealedFetch(req, 'image'));
     return;                                               // everything else (JSON, downloads, uploads): normal network handling
   }
   if (EXTERNAL_HOSTS.test(req.url)) event.respondWith(staleWhileRevalidate(req));
