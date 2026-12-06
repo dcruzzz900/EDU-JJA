@@ -67,7 +67,7 @@ function fakeNet() {
   const json = (o, extra = {}) => new Response(JSON.stringify(o), { status: 200, headers: Object.assign({ "Content-Type": "application/json" }, extra) });
   n.fetch = async (input, init = {}) => {
     const url = new URL(typeof input === "string" ? input : input.url, ORIGIN), p = url.pathname + url.search, method = (init.method || input.method || "GET").toUpperCase();
-    n.log.push({ method, p, cache: (input && input.cache) || init.cache });
+    n.log.push({ method, p, cache: (input && input.cache) || init.cache, prep: !!(init.headers && init.headers["X-SH-Prepare"]) });
     if (!n.online) throw new TypeError("network down");
     if (url.pathname === "/api/sync/ping") return json({ ok: true });
     if (url.pathname === "/api/sync/session") return json({ authenticated: n.authed, fingerprint: n.fp, username: "aokafor", csrf: "tok", offline_window_days: 7 });
@@ -335,6 +335,15 @@ const pagesCache = (st, fp) => st.caches.open("sh-pages-v114-" + fp);
     const st = fresh(), w = loadWorker(st), a = await signIn(st, "fp-a"); await w.message({ type: "SET_USER", fingerprint: "fp-a" });
     await w.fetchEvent(nav("/dashboard")); await w.fetchEvent(nav("/login")); await w.fetchEvent(nav("/logout"));
     assert.ok((await a.store.metaGet("verifiedAt:fp-a")) > 0); assert.ok((await st.caches.keys()).includes("sh-pages-v114-fp-a"));
+  });
+  await t("the silent offline download marks every page request (X-SH-Prepare) so the server can keep it away from the person's session", async () => {
+    const st = fresh(), w = loadWorker(st); await signIn(st, "fp-a"); await w.message({ type: "SET_USER", fingerprint: "fp-a" });
+    st.net.pages["/hub"] = '<a href="/timetable/teacher/9">someone else</a><a href="/mine">mine</a>';
+    await w.message({ type: "PREPARE", urls: ["/hub"], fingerprint: "fp-a" }); await new Promise((r) => setTimeout(r, 300));
+    const pages = st.net.log.filter((l) => l.method === "GET" && !l.p.startsWith("/static") && !l.p.startsWith("/api/") && l.p !== "/login" && l.p !== "/offline");
+    assert.ok(pages.some((l) => l.p === "/timetable/teacher/9"), "the crawl does follow links (that is how pages become available offline)");
+    assert.ok(pages.length >= 2 && pages.every((l) => l.prep), "every crawled page request is marked: " + JSON.stringify(pages));
+    const before = st.net.log.length; await w.fetchEvent(nav("/mine")); assert.strictEqual(st.net.log.slice(before).filter((l) => l.p === "/mine").every((l) => !l.prep), true, "a request the person makes is NOT marked");
   });
   console.log(process.exitCode ? "SW TESTS FAILED" : "SW TESTS PASSED " + pass);
 })();
