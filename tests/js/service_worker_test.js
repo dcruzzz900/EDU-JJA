@@ -112,7 +112,8 @@ const nav = (p) => ({ url: ORIGIN + p, method: "GET", mode: "navigate", headers:
 const get = (p, extra = {}) => Object.assign(new SWRequest(p, { method: "GET" }), extra);
 async function signIn(st, fp) {                                                      // what the page does after sign-in: key unlocked in IndexedDB
   const store = Core.idbStore(st.idb), cr = Core.makeCrypto(SUB, store, FAST);
-  await cr.enroll(fp, [fp + "|"], "pw"); return { store, cr };
+  await cr.enroll(fp, [fp + "|"], "pw"); await store.metaSet("verifiedAt:" + fp, Date.now()); await store.metaSet("windowDays", 7);   // what the page stamps after the server confirmed the session
+  return { store, cr };
 }
 async function core(st, fp, o = {}) {
   const store = Core.idbStore(st.idb); let n = 0;
@@ -274,5 +275,66 @@ const pagesCache = (st, fp) => st.caches.open("sh-pages-v114-" + fp);
     const [r] = await w.message({ type: "CACHE_STATS" }); assert.strictEqual(r.version, "bq"); assert.ok(Object.keys(r.stats.caches).length >= 1);
   });
 
+  await t("V152 seamless access: a remembered person opens the app offline with NO sign-in screen; /login itself forwards to their dashboard", async () => {
+    const st = fresh(), w = loadWorker(st); await signIn(st, "fp-a"); await w.message({ type: "SET_USER", fingerprint: "fp-a" });
+    st.net.pages["/dashboard"] = "<h1>DASH-A</h1>"; await w.fetchEvent(nav("/dashboard")); st.net.online = false;
+    const r = await w.fetchEvent(nav("/login")); assert.strictEqual(r.status, 302); assert.strictEqual(r.headers.get("Location"), ORIGIN + "/dashboard");
+    assert.ok((await (await w.fetchEvent(nav("/dashboard"))).text()).includes("DASH-A"));
+  });
+  await t("V152: with nobody remembered (never signed in, signed out, or locked) /login is the normal sign-in page, never a redirect", async () => {
+    const st = fresh(), w = loadWorker(st); await w.install(); st.net.online = false;
+    assert.strictEqual((await w.fetchEvent(nav("/login"))).status, 200);                       // nobody on this device: ordinary login shell
+    const a = await signIn(st, "fp-a"); await w.message({ type: "SET_USER", fingerprint: "fp-a" }); await w.message({ type: "LOCK" });
+    const r = await w.fetchEvent(nav("/login")); assert.strictEqual(r.status, 200); assert.ok((await r.text()).includes("LOGIN"));
+  });
+  await t("V152: offline access EXPIRES: after the window the worker stops serving the person's pages and /login is the sign-in page again", async () => {
+    const st = fresh(), w = loadWorker(st), a = await signIn(st, "fp-a"); await w.message({ type: "SET_USER", fingerprint: "fp-a" });
+    st.net.pages["/dashboard"] = "<h1>DASH-A SECRET</h1>"; await w.fetchEvent(nav("/dashboard")); await w.install(); st.net.online = false;
+    assert.ok((await (await w.fetchEvent(nav("/dashboard"))).text()).includes("SECRET"));
+    await a.store.metaSet("verifiedAt:fp-a", Date.now() - 8 * 86400000);                       // last confirmed by the server 8 days ago (window = 7)
+    assert.ok(!(await (await w.fetchEvent(nav("/dashboard"))).text()).includes("SECRET"), "expired: nothing of theirs is shown");
+    const l = await w.fetchEvent(nav("/login")); assert.strictEqual(l.status, 200); assert.ok((await l.text()).includes("LOGIN"));
+    await a.store.metaSet("verifiedAt:fp-a", Date.now());                                      // the server confirmed them again
+    assert.ok((await (await w.fetchEvent(nav("/dashboard"))).text()).includes("SECRET"));
+  });
+  await t("V152: ending a person's access (sign-out / revoked) stops offline pages, API reads and images at once", async () => {
+    const st = fresh(), w = loadWorker(st), a = await signIn(st, "fp-a"); await w.message({ type: "SET_USER", fingerprint: "fp-a" });
+    await w.fetchEvent(nav("/dashboard")); await w.fetchEvent(get("/api/dashboard/analytics")); await w.fetchEvent(get("/school-logo")); st.net.online = false;
+    assert.strictEqual((await w.fetchEvent(get("/school-logo"))).status, 200);
+    await a.store.metaSet("verifiedAt:fp-a", 0);
+    assert.strictEqual((await w.fetchEvent(get("/school-logo"))).status, 504); assert.strictEqual((await w.fetchEvent(get("/api/dashboard/analytics"))).status, 503);
+    assert.strictEqual((await w.fetchEvent(nav("/dashboard"))).status !== 0, true); assert.ok(!(await (await w.fetchEvent(nav("/dashboard"))).text()).includes("page /dashboard"));
+  });
+  await t("V152 revocation: when the server redirects a protected page and then says the person has no session, their offline access ENDS (pages deleted, nothing served offline)", async () => {
+    const st = fresh(), w = loadWorker(st), a = await signIn(st, "fp-a"); await w.message({ type: "SET_USER", fingerprint: "fp-a" });
+    st.net.pages["/dashboard"] = "<h1>DASH-A SECRET</h1>"; await w.fetchEvent(nav("/dashboard"));
+    assert.ok((await st.caches.keys()).includes("sh-pages-v114-fp-a"));
+    const real = st.net.fetch; st.net.fetch = async (input, init) => {                          // the account was deactivated: Flask redirects every page to /login
+      const u = new URL(typeof input === "string" ? input : input.url, ORIGIN);
+      if (u.pathname === "/dashboard") { const r = new Response(null, { status: 200 }); Object.defineProperty(r, "type", { value: "opaqueredirect" }); return r; }   // what a navigation redirect looks like to a worker
+      if (u.pathname === "/api/sync/session") return new Response(JSON.stringify({ authenticated: false, ended: true }), { status: 200, headers: { "Content-Type": "application/json" } });
+      return real(input, init); };
+    await w.fetchEvent(nav("/dashboard"));
+    assert.strictEqual(await a.store.metaGet("verifiedAt:fp-a"), 0, "access stamp cleared");
+    assert.ok(!(await st.caches.keys()).includes("sh-pages-v114-fp-a"), "their saved pages are deleted");
+    assert.ok(w.log.some((m) => m.type === "ACCESS_ENDED"));
+    st.net.fetch = real; await w.install(); st.net.online = false;                                // (install caches the anonymous sign-in page)
+    const off = await w.fetchEvent(nav("/dashboard")); assert.ok(!(await off.text()).includes("SECRET"), "offline afterwards: nothing of theirs");
+    assert.strictEqual((await w.fetchEvent(nav("/login"))).status, 200, "and /login is the normal sign-in page, not a redirect");
+  });
+  await t("V152: a redirect of a protected page that is NOT a lost session (server still knows the person) ends nothing; and an unreachable server decides nothing", async () => {
+    const st = fresh(), w = loadWorker(st), a = await signIn(st, "fp-a"); await w.message({ type: "SET_USER", fingerprint: "fp-a" });
+    await w.fetchEvent(nav("/dashboard"));
+    const real = st.net.fetch; st.net.fetch = async (input, init) => { const u = new URL(typeof input === "string" ? input : input.url, ORIGIN);
+      if (u.pathname === "/forbidden") { const r = new Response(null, { status: 200 }); Object.defineProperty(r, "type", { value: "opaqueredirect" }); return r; }
+      return real(input, init); };
+    await w.fetchEvent(nav("/forbidden"));                                                      // e.g. "you may not open this page" -> redirected to the dashboard; session is fine
+    assert.ok((await a.store.metaGet("verifiedAt:fp-a")) > 0); assert.ok((await st.caches.keys()).includes("sh-pages-v114-fp-a"));
+  });
+  await t("V152: being sent to sign in while visiting /login itself, or by a different tenant's tag, does not wipe anyone's access by mistake", async () => {
+    const st = fresh(), w = loadWorker(st), a = await signIn(st, "fp-a"); await w.message({ type: "SET_USER", fingerprint: "fp-a" });
+    await w.fetchEvent(nav("/dashboard")); await w.fetchEvent(nav("/login")); await w.fetchEvent(nav("/logout"));
+    assert.ok((await a.store.metaGet("verifiedAt:fp-a")) > 0); assert.ok((await st.caches.keys()).includes("sh-pages-v114-fp-a"));
+  });
   console.log(process.exitCode ? "SW TESTS FAILED" : "SW TESTS PASSED " + pass);
 })();

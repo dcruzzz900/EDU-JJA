@@ -106,7 +106,7 @@ const score = (n, ca1) => ({ method: "POST", url: "/api/scores/1/1/row", kind: "
   });
   await t("signed-out device keeps the queue and reports 'Sync Failed' with a clear message", async () => {
     const sv = fakeServer(), { core } = await make(sv); await core.enqueue(score(1, 1)); sv.authed = false; await core.syncNow();
-    assert.strictEqual(core.state().pending, 1); assert.strictEqual(core.state().status, "failed"); assert.ok(/password/i.test(core.state().error)); assert.strictEqual(core.state().needsLogin, true);
+    assert.strictEqual(core.state().pending, 1); assert.strictEqual(core.state().status, "failed"); assert.ok(/sign in again/i.test(core.state().error) && !/password/i.test(core.state().error)); assert.strictEqual(core.state().needsLogin, true);
   });
   await t("changes belong to their user: another user on the same device never replays them", async () => {
     const sv = fakeServer(), { core, store } = await make(sv); await core.enqueue(score(1, 1));
@@ -212,12 +212,19 @@ const score = (n, ca1) => ({ method: "POST", url: "/api/scores/1/1/row", kind: "
     await core.syncNow();
     assert.deepStrictEqual(sv.log.map((l) => JSON.parse(l.body).student_id), [2, 1]); assert.strictEqual((await store.all()).length, 0);
   });
-  await t("enrolling again after a password change starts a fresh key; old waiting data is reported, not retried forever", async () => {
-    const sv = fakeServer(), { core, store } = await mkUsers(sv); await core.setUser("fp-A"); await core.enqueue(score(1, 10));
+  await t("enrolling again after a password change, with the key LOCKED, starts a fresh key; old waiting data is reported, not retried forever", async () => {
+    const sv = fakeServer(), { core, store, crypto } = await mkUsers(sv); await core.setUser("fp-A"); await core.enqueue(score(1, 10));
     assert.strictEqual(await core.enrollOrUnlock("fp-A", ["ada|"], "pw-A"), true, "same password: simply re-opens");
+    await crypto.lock("fp-A");                                              // (V152: an OPEN key is kept - see the next test)
     assert.strictEqual(await core.enrollOrUnlock("fp-A", ["ada|"], "NEW-pw"), true, "new password: new key");
     sv.fp = "fp-A"; await core.syncNow(); const q = await core.listQueue();
     assert.strictEqual(q[0].state, "failed"); assert.ok(/can no longer be opened/.test(q[0].error)); assert.strictEqual(sv.log.length, 0);
+  });
+  await t("V152: a key that is already open is KEPT when the password changed: waiting changes stay readable and are delivered", async () => {
+    const sv = fakeServer(), { core, store } = await mkUsers(sv); await core.setUser("fp-A"); await core.enqueue(score(1, 10));
+    assert.strictEqual(await core.enrollOrUnlock("fp-A", ["ada|"], "NEW-pw"), true);
+    sv.fp = "fp-A"; await core.syncNow({ manual: true });
+    assert.strictEqual((await store.all()).length, 0); assert.strictEqual(sv.log.length, 1);
   });
   await t("a person can be removed from the device: their key, aliases and sign-in are gone", async () => {
     const sv = fakeServer(), { core, crypto } = await mkUsers(sv); sv.fp = "fp-B"; await core.sessionInfo();
