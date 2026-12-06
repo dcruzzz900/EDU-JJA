@@ -434,18 +434,30 @@ def _register_routes():
     @sync_bp.route("/api/sync/session")
     def sync_session():
         """Tells the browser who is signed in (so it can namespace its local data) and hands it a fresh CSRF token."""
-        uname = ""
+        uname, ended = "", False
         if session.get("user_id"):
             conn = get_db()
             try:
-                r = conn.execute("SELECT username FROM users WHERE id=?", (session.get("user_id"),)).fetchone()
-                uname = (r["username"] if r else "") or ""
+                u = conn.execute("SELECT username, is_active, school_id, tenant_id FROM users WHERE id=?", (session.get("user_id"),)).fetchone()
+                sch = conn.execute("SELECT id, tenant_id, activation_status, is_suspended, is_archived FROM schools WHERE id=?", (session.get("school_id"),)).fetchone()
             finally:
                 conn.close()
-        resp = jsonify({"authenticated": bool(session.get("user_id")), "fingerprint": user_fingerprint(), "username": uname,
+            # The same rules every protected page applies (login_required): a session must not outlive its account, its school, or its tenant.
+            # Devices use this endpoint to learn that their remembered person is no longer allowed, so offline access ends the moment the
+            # server is reachable again.
+            valid = bool(u and u["is_active"] and sch and u["school_id"] == sch["id"] and u["tenant_id"] == sch["tenant_id"]
+                         and session.get("tenant_id") == sch["tenant_id"] and sch["activation_status"] == "active"
+                         and not sch["is_suspended"] and not sch["is_archived"])
+            if valid:
+                uname = u["username"] or ""
+            else:
+                session.clear()
+                ended = True
+        resp = jsonify({"authenticated": bool(session.get("user_id")), "ended": ended, "fingerprint": user_fingerprint(), "username": uname,
                         "role": session.get("role"), "school_id": session.get("school_id"),
                         "csrf": _hooks["get_csrf_token"](),
-                        "verified_at": _now(), "offline_window_days": int(current_app.config.get("OFFLINE_WINDOW_DAYS", 7))})
+                        "verified_at": _now(), "offline_window_days": int(current_app.config.get("OFFLINE_WINDOW_DAYS", 7)),
+                        "offline_idle_minutes": int(current_app.config.get("OFFLINE_IDLE_LOCK_MINUTES", 0))})
         resp.headers["Cache-Control"] = "no-store"
         return resp
 

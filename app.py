@@ -904,6 +904,19 @@ def inject_auth_branding():
                     auth_background_style="plain", auth_show_school_name=True)
 
 
+def _ended_session_response(message):
+    """Redirect to sign-in with a message - except for a device's own session probe (/api/sync/session), which gets a plain JSON answer
+    ("this session ended") so the device can end that person's offline access instead of choking on a sign-in page."""
+    if request.path == "/api/sync/session":
+        resp = jsonify({"authenticated": False, "ended": True, "fingerprint": "", "username": "", "role": None, "school_id": None,
+                        "csrf": get_csrf_token(), "offline_window_days": int(app.config.get("OFFLINE_WINDOW_DAYS", 7)),
+                        "offline_idle_minutes": int(app.config.get("OFFLINE_IDLE_LOCK_MINUTES", 0))})
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+    flash(message, "error")
+    return redirect(url_for("login"))
+
+
 @app.before_request
 def _check_force_logout():
     school_id = session.get("school_id")
@@ -914,8 +927,7 @@ def _check_force_logout():
         conn.close()
         if row and row["force_logout_at"] and login_time <= row["force_logout_at"]:
             session.clear()
-            flash("You've been signed out by your school administrator. Please log in again.", "error")
-            return redirect(url_for("login"))
+            return _ended_session_response("You've been signed out by your school administrator. Please log in again.")
     return None
 
 
@@ -5665,8 +5677,7 @@ def _refresh_staff_identity():
         return None
     if not row or not row["is_active"] or row["school_id"] != session.get("school_id"):
         session.clear()
-        flash("Your session has ended. Please sign in again.", "error")
-        return redirect(url_for("login"))
+        return _ended_session_response("Your session has ended. Please sign in again.")
     if row["role"] == "teacher" and not (row["rbac_role"] or "").strip():
         # Staff who joined before role assignments existed (or whose signup predates them) get the default Teacher role once.
         try:
@@ -12665,6 +12676,8 @@ def admin_school_fees():
 
 # ---------- V113: offline-first sync (idempotent replay, conflict detection, Sync Center) ----------
 app.config["OFFLINE_WINDOW_DAYS"] = int(os.environ.get("OFFLINE_WINDOW_DAYS", "7"))
+# V152: seamless offline sign-in. 0 = never lock an offline device for being idle (default); set minutes to opt in. The offline window above still applies.
+app.config["OFFLINE_IDLE_LOCK_MINUTES"] = int(os.environ.get("OFFLINE_IDLE_LOCK_MINUTES", "0") or 0)
 import offline_sync as _offline_sync
 app.jinja_env.globals["sh_user_fingerprint"] = _offline_sync.user_fingerprint
 _offline_sync.init_offline_sync(app, login_required=login_required, current_term=current_term, get_csrf_token=get_csrf_token,
