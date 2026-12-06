@@ -279,6 +279,29 @@ def _stored_path(namespace, filename):
 # of just whoever is actually hammering a route.
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
 
+
+class _PrepareLeavesSessionAlone:
+    """The silent offline download (service worker header X-SH-Prepare) walks every link of every page, including pages this person may not open
+    (other teachers' timetables, admin screens). Those refusals flash a message and redirect; because the flash lives in the session cookie, the message
+    then showed up on whatever page the person opened next - and the crawl's many parallel responses, each carrying its own older copy of the session,
+    could overwrite the real one and change the form security token ("That page was open too long"). A request that carries the header therefore never
+    gets to set the session cookie: it reads the session, renders, and changes nothing."""
+
+    def __init__(self, wsgi):
+        self.wsgi = wsgi
+
+    def __call__(self, environ, start_response):
+        if environ.get("HTTP_X_SH_PREPARE") != "1":
+            return self.wsgi(environ, start_response)
+        name = (app.config.get("SESSION_COOKIE_NAME") or "session") + "="
+
+        def quiet(status, headers, exc_info=None):
+            return start_response(status, [(k, v) for k, v in headers if not (k.lower() == "set-cookie" and v.startswith(name))], exc_info)
+        return self.wsgi(environ, quiet)
+
+
+app.wsgi_app = _PrepareLeavesSessionAlone(app.wsgi_app)
+
 # Cookie hardening. SameSite=Lax is safe for this app everywhere. "Secure"
 # (send the cookie only over HTTPS) is opt-in so a plain-http local test still
 # works: set SESSION_COOKIE_SECURE=1 on any real HTTPS deployment.
