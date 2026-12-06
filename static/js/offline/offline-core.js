@@ -44,7 +44,9 @@
     var ITER = opts.iterations || 250000;
     if (!subtle) return { enabled: false, enc: async function (t) { return t; }, dec: async function (t) { return t; }, encBuf: async function (b) { return b; }, decBuf: async function (b) { return b; },
       enroll: async function () { return false; }, unlock: async function () { return false; }, lock: async function () {}, isUnlocked: async function () { return false; },
-      findUser: async function () { return null; }, addAliases: async function () {}, removeUser: async function () {}, listUsers: async function () { return []; } };
+      findUser: async function () { return null; }, addAliases: async function () {}, removeUser: async function () {}, listUsers: async function () { return []; },
+      deviceEnroll: async function () { return false; }, hasWrapped: async function () { return false; },
+      prepareHandoff: async function () { return false; }, adoptHandoff: async function () { return false; }, discardHandoff: async function () {} };
     var rnd = function (n) { return (root.crypto || globalThis.crypto).getRandomValues(new Uint8Array(n)); };
     async function keyFor(fp, legacy) {
       var k = await store.keyGet(legacy ? "device" : "unlocked:" + fp);
@@ -78,8 +80,36 @@
       for (var i = 0; i < aliases.length; i++) await store.userPut("alias:" + aliases[i], fp);
       return unlock(fp, password);
     }
+    /* V152: a person whose session is already verified by the server (signed in online) gets a key made on this device itself: non-extractable
+       (JavaScript can use it but never read or export it), stored only in this browser's IndexedDB, nothing derived from or stored of a password.
+       Used when no password is at hand (session restored from the remembered session cookie), so nobody is ever asked for one. */
+    async function deviceEnroll(fp, aliases) {
+      var key = await subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+      await store.userPut("user:" + fp, { fp: fp, aliases: (aliases || []).slice(), created: Date.now(), mode: "device" });
+      await store.keyPut("unlocked:" + fp, key); return true;
+    }
+    async function hasWrapped(fp) { var r = await store.userGet("user:" + fp); return !!(r && r.wrapped); }
+    /* V152: NO PASSWORD is carried from the sign-in page to the next page. At the moment of sign-in the page derives everything it will need
+       (a fresh key wrapped with the password, and a non-extractable copy of that key) and parks that bundle in IndexedDB; the password itself is
+       never written anywhere. After the SERVER confirms the session the bundle is adopted for the confirmed person (single use, expires in 2 min). */
+    async function prepareHandoff(password, alias) {
+      var salt = rnd(16), iv = rnd(12), dek = await subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
+      var raw = await subtle.exportKey("raw", dek), wrapped = await subtle.wrapKey("raw", dek, await kek(password, salt, ITER), { name: "AES-GCM", iv: iv });
+      var key = await subtle.importKey("raw", raw, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+      await store.userPut("handoff", { alias: alias, salt: b64(salt), iter: ITER, iv: b64(iv), wrapped: b64(wrapped), t: Date.now() });
+      await store.keyPut("handoff", key); return true;
+    }
+    async function discardHandoff() { await store.userDel("handoff"); await store.keyDel("handoff"); }
+    async function adoptHandoff(fp, aliases) {
+      var rec = await store.userGet("handoff"), key = await store.keyGet("handoff");
+      await discardHandoff();
+      if (!rec || !key || Date.now() - rec.t > 120000) return false;
+      await store.userPut("user:" + fp, { fp: fp, salt: rec.salt, iter: rec.iter, iv: rec.iv, wrapped: rec.wrapped, aliases: (aliases || []).slice(), created: Date.now() });
+      for (var i = 0; i < (aliases || []).length; i++) await store.userPut("alias:" + aliases[i], fp);
+      await store.keyPut("unlocked:" + fp, key); return true;
+    }
     return {
-      enabled: true, encBuf: encBuf, decBuf: decBuf, enroll: enroll, unlock: unlock,
+      enabled: true, encBuf: encBuf, decBuf: decBuf, enroll: enroll, unlock: unlock, deviceEnroll: deviceEnroll, hasWrapped: hasWrapped, prepareHandoff: prepareHandoff, adoptHandoff: adoptHandoff, discardHandoff: discardHandoff,
       enc: async function (t, fp) { return b64(await encBuf(new TextEncoder().encode(t), fp)); },
       dec: async function (t, fp, legacy) { return new TextDecoder().decode(await decBuf(unb64(t), fp, legacy)); },
       lock: async function (fp) { await store.keyDel("unlocked:" + fp); },
@@ -226,10 +256,17 @@
     async function sessionInfo() {
       var r = await fetchFn("/api/sync/session", { cache: "no-store", credentials: "same-origin" });
       if (!r.ok) throw new Error("session " + r.status);
-      var j = await r.json();
+      var j;
+      try { j = await r.json(); }
+      catch (e) {
+        /* the server answered with its sign-in page instead of JSON: the session is gone (never "unknown") */
+        if (r.redirected || /\/login/.test(r.url || "")) j = { authenticated: false, ended: true, fingerprint: "", username: "", csrf: "" };
+        else throw e;
+      }
       if (j.authenticated) {
         S.fingerprint = j.fingerprint; await store.metaSet("fingerprint", j.fingerprint);
         await store.metaSet("verifiedAt:" + j.fingerprint, now()); await store.metaSet("windowDays", j.offline_window_days || 7);
+        await store.metaSet("idleMinutes", j.offline_idle_minutes || 0);
       }
       return j;
     }
@@ -273,9 +310,70 @@
     }
 
     /* enroll (first online sign-in on this device) or re-open (later online sign-ins) the person's encrypted storage */
+    /* Seamless access (V152): called once the SERVER has confirmed this person's session. Makes sure their offline key is open without
+       asking for anything. The only case that cannot be done silently: an older password-protected key is locked AND changes made with it are
+       still waiting (they can only be opened with that password) - the caller then falls back to the old one-time password prompt. */
+    async function ensureDeviceAccess(fp, aliases) {
+      if (!crypto.enabled) return { ok: false, reason: "no-crypto" };
+      if (await crypto.isUnlocked(fp)) return { ok: true, mode: "existing" };
+      if (await crypto.hasWrapped(fp)) {
+        var waiting = (await store.all()).filter(function (e) { return e.userFp === fp; }).length;
+        if (waiting) return { ok: false, reason: "locked-pending" };
+        await crypto.removeUser(fp);                              // nothing is encrypted with the old key that matters: replace it
+      }
+      await crypto.deviceEnroll(fp, aliases || []);
+      return { ok: true, mode: "device" };
+    }
+    /* End this person's offline access on this device (sign-out, ended or revoked session). Their access timestamp is cleared, so the worker and
+       the page stop serving their data. Waiting changes are never thrown away: their key stays (or stays locked, for a password-protected key). */
+    async function forgetAccess(fp, opts) {
+      fp = fp || S.fingerprint; if (!fp) return { kept: false, purged: false };
+      var revoked = !!(opts && opts.revoked);
+      if (await crypto.hasWrapped(fp)) {
+        /* password-protected profile: signing out locks it (the password is the gate, so the shared-device offline password sign-in keeps working);
+           only a REVOKED person also loses the right to reopen it offline */
+        await crypto.lock(fp); if (revoked) await store.metaSet("verifiedAt:" + fp, 0);
+        return { kept: true, purged: false };
+      }
+      await store.metaSet("verifiedAt:" + fp, 0);                // passwordless device key: there is no other gate, so the access stamp is the gate
+      var waiting = (await store.all()).filter(function (e) { return e.userFp === fp; }).length;
+      if (waiting) return { kept: true, purged: false };
+      await crypto.removeUser(fp); return { kept: false, purged: true };
+    }
+    /* Called by the sign-in page at the moment of sign-in (online path). A person already enrolled here with this password just has their key
+       re-opened; a new person gets a parked key bundle that adoptEnrollment() claims once the server has confirmed who signed in. */
+    async function prepareEnrollment(identifier, school, password) {
+      if (!crypto.enabled || !password) return false;
+      var alias = aliasOf(identifier, school), fp = await crypto.findUser(alias);
+      if (fp && (await crypto.unlock(fp, password))) { await crypto.discardHandoff(); return true; }
+      return crypto.prepareHandoff(password, alias);
+    }
+    async function adoptEnrollment(fp, aliases) {
+      if (!crypto.enabled) return false;
+      if (await crypto.isUnlocked(fp)) { await crypto.discardHandoff(); if (await store.userGet("user:" + fp)) await crypto.addAliases(fp, aliases || []); return true; }
+      var rec = await store.userGet("user:" + fp);
+      if (rec && rec.wrapped && (await store.all()).some(function (e) { return e.userFp === fp; })) { await crypto.discardHandoff(); return false; }   // never replace a key that waiting changes depend on
+      return crypto.adoptHandoff(fp, aliases);
+    }
+    /* A sign-out made while offline cannot reach the server; remember it and finish it as soon as the server is reachable */
+    var flushing = null;
+    async function flushSignout() {
+      /* single flight: every caller (the sign-in page's connection check, its submit, the app page) awaits the SAME request, so a late duplicate
+         can never close the session that a new sign-in has just created */
+      if (flushing) return flushing;
+      flushing = (async function () {
+        if (!(await store.metaGet("signoutPending"))) return false;
+        try { await fetchFn("/logout", { credentials: "same-origin", cache: "no-store", redirect: "manual" }); } catch (e) { return false; }
+        await store.metaSet("signoutPending", 0); return true;
+      })();
+      try { return await flushing; } finally { flushing = null; }
+    }
     async function enrollOrUnlock(fp, aliases, password) {
       if (!crypto.enabled) return false;
       var rec = await store.userGet("user:" + fp);
+      /* V152: if this person's key is already open on this device it is KEPT. A new key (for example after a password change) would leave the
+         waiting changes and saved pages encrypted with the old one unreadable. */
+      if (await crypto.isUnlocked(fp)) { if (rec) await crypto.addAliases(fp, aliases); return true; }
       if (rec && await crypto.unlock(fp, password)) { await crypto.addAliases(fp, aliases); return true; }
       return crypto.enroll(fp, aliases, password);          // new person, or the password was changed since: start a fresh key
     }
@@ -420,7 +518,7 @@
         S.otherContext = false;
         var info;
         try { info = await sessionInfo(); } catch (e) { setStatus("failed", { error: "Could not reach the server session." }); return snapshot(); }
-        if (!info.authenticated) { setStatus("failed", { needsLogin: true, error: "Enter your password to send your waiting changes. They are safe on this device." }); return snapshot(); }
+        if (!info.authenticated) { setStatus("failed", { needsLogin: true, error: "Sign in again to send your waiting changes. They are safe on this device." }); return snapshot(); }
         S.needsLogin = false; S.locked = false;
         if (crypto.enabled && !(await crypto.isUnlocked(S.fingerprint))) { setStatus("failed", { locked: true, error: "Enter your password to unlock this device so waiting changes can be sent." }); return snapshot(); }
         var all = await refreshCounts();
@@ -490,7 +588,7 @@
 
     return { init: init, metaGet: function (k) { return store.metaGet(k); }, metaSet: function (k, v) { return store.metaSet(k, v); }, queueAll: function () { return store.all(); }, queueDelete: function (id) { return store.del(id); }, setUser: setUser, serverLogin: serverLogin, offlineLogin: offlineLogin, enrollOrUnlock: enrollOrUnlock, crypto: crypto, aliasOf: aliasOf, on: on, state: snapshot, ping: ping, checkConnection: checkConnection, sessionInfo: sessionInfo, offlineAllowed: offlineAllowed,
              enqueue: enqueue, listQueue: listQueue, remove: remove, retry: retry, syncNow: syncNow, schedule: schedule, refreshCounts: refreshCounts,
-             getVersion: getVersion, setVersion: setVersion, hasPending: hasPending, storageInfo: storageInfo, requestPersist: requestPersist, backoffFor: backoffFor, owner: owner, _store: store };
+             getVersion: getVersion, setVersion: setVersion, hasPending: hasPending, storageInfo: storageInfo, requestPersist: requestPersist, ensureDeviceAccess: ensureDeviceAccess, prepareEnrollment: prepareEnrollment, adoptEnrollment: adoptEnrollment, forgetAccess: forgetAccess, flushSignout: flushSignout, backoffFor: backoffFor, owner: owner, _store: store };
   }
 
   /* ---------- browser wiring ---------- */

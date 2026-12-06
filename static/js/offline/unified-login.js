@@ -15,9 +15,9 @@
   var MSG = {
     checking: "Checking your connection…",
     online: "",                                           // V118: nothing is shown while online (only the offline states are explained)
-    offline_ok: "Offline — you can sign in with this device if you have signed in here before while online.",
-    offline_new: "Offline — this device has not been set up yet. Connect to the internet and sign in once; after that you can sign in offline here.",
-    offline_https: "Offline — offline sign-in needs a secure (HTTPS) connection on this device. Connect to the internet to sign in."
+    /* V152: the sign-in page looks and reads the same online and offline - no offline-mode banner. Somebody who is remembered on this device
+       never gets here offline (the app opens straight to their dashboard); anyone else simply gets a clear message if they press Sign in. */
+    offline_ok: "", offline_new: "", offline_https: ""
   };
   var FIRST_TIME = "This device has not been set up for offline sign-in. Connect to the internet and sign in once first.";
   var NEXT_BLOCK = /^\/(login|logout|offline|api\/|static\/|platform|student\/|parent\/|service-worker|manifest)/;
@@ -41,8 +41,11 @@
   function refresh() {
     return core.ready.then(function () { return core.checkConnection(); }).then(function (isUp) {
       var wasUp = up; up = isUp;
-      if (wasUp === false && isUp && loadedOffline) { loadedOffline = false; return freshToken().then(function () { return isUp; }); }
-      return isUp;
+      /* finish a sign-out made while offline BEFORE taking a token: closing the server session invalidates any token issued earlier */
+      return (isUp ? core.flushSignout().catch(function () { return false; }) : Promise.resolve(false)).then(function (signedOut) {
+        if (wasUp === false && isUp && (loadedOffline || signedOut)) { loadedOffline = false; return freshToken().then(function () { return isUp; }); }
+        return isUp;
+      });
     }).then(function (isUp) { return countEnrolled().then(function (n) { enrolled = n; render(); return isUp; }); });
   }
   /* the anonymous cached page carries a throw-away token; ask the server for the real one (keeps whatever was typed) */
@@ -92,7 +95,10 @@
     refresh().then(function (isUp) { return isUp ? true : new Promise(function (r) { setTimeout(r, 900); }).then(refresh); }).then(function (isUp) {
       if (isUp) {
         var go = function () { busy = false; HTMLFormElement.prototype.submit.call(form); };
-        return loadedOffline ? freshToken().then(go) : go();
+        /* a sign-out made earlier while offline is finished on the server FIRST, so it can never log out the session this sign-in creates */
+        var prep = core.prepareEnrollment(form.elements.username.value, form.elements.school_code ? form.elements.school_code.value : "", form.elements.password.value).catch(function () {});
+        var capped = Promise.race([prep, new Promise(function (r) { setTimeout(r, 4000); })]);                 // never hold the sign-in back for more than a moment
+        return core.flushSignout().catch(function () { return false; }).then(function (signedOut) { return capped.then(function () { return (loadedOffline || signedOut) ? freshToken().then(go) : go(); }); });
       }
       return signInOffline().then(function (r) {
         forget();

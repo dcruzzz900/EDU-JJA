@@ -11,13 +11,13 @@
   var meta = document.querySelector('meta[name="sh-user"]');
   var fingerprint = meta ? meta.getAttribute("content") : "";
   var signedIn = !!fingerprint;
-  /* Sign-in page: remember what was typed for ONE page load so the next page can set up this person's encrypted offline storage
-     (their password is only needed once per device; it is never sent anywhere else and is removed as soon as it has been used). */
+  /* Sign-in page: remember WHO signed in (never the password) for ONE page load, so the next page can attach the key that the sign-in page
+     prepared (see prepareEnrollment in offline-core.js) to the person the server confirms. */
   var loginForm = document.getElementById("unifiedLoginForm");
   if (loginForm) {
     try { sessionStorage.removeItem("sh-login"); } catch (e) {}
     loginForm.addEventListener("submit", function () {
-      try { sessionStorage.setItem("sh-login", JSON.stringify({ u: loginForm.elements.username.value, s: loginForm.elements.school_code ? loginForm.elements.school_code.value : "", p: loginForm.elements.password.value, t: Date.now() })); } catch (e) {}
+      try { sessionStorage.setItem("sh-login", JSON.stringify({ u: loginForm.elements.username.value, s: loginForm.elements.school_code ? loginForm.elements.school_code.value : "", t: Date.now() })); } catch (e) {}
     });
   }
   function takeHandoff() {
@@ -102,24 +102,16 @@
   }
   /* a person who signed in offline has no server session yet: ask for the password once to send their waiting changes */
   var loginPrompt = false;
+  /* V152: no password dialog. If the server no longer knows this person (their session ended or was revoked), a small note offers the NORMAL
+     sign-in page; whatever is waiting stays safely on the device and is sent right after they sign in. */
   function promptServerLogin() {
     if (loginPrompt || !signedIn) return; loginPrompt = true;
-    core.crypto.listUsers().then(function (us) {
-      var me = us.filter(function (u) { return u.fp === fingerprint; })[0], parts = me ? (me.aliases[0] || "|").split("|") : ["", ""];
-      var d = document.createElement("div"); d.className = "sh-prep no-print"; d.setAttribute("role", "dialog");
-      d.innerHTML = "<div class='box'><h2 style='font-size:1.15rem'>You are back online</h2><p>Enter your password to send the changes you made offline.</p><input type='password' autocomplete='current-password' placeholder='Your password' style='width:100%;padding:10px;border-radius:10px;border:0;margin:6px 0'><div class='msg' style='min-height:1.4em;color:#ffb4b4'></div><button type='button' class='go'>Send my changes</button> <button type='button' class='later' style='background:#475569'>Later</button></div>";
-      document.body.appendChild(d);
-      var inp = d.querySelector("input"), msg = d.querySelector(".msg"); inp.focus();
-      d.querySelector(".later").onclick = function () { d.remove(); setTimeout(function () { loginPrompt = false; }, 120000); };
-      function go() {
-        msg.textContent = "";
-        core.serverLogin(parts[0], parts[1], inp.value).then(function (ok) {
-          if (!ok) { msg.textContent = "Could not sign in. Check your password."; return; }
-          d.remove(); loginPrompt = false; core.syncNow({ manual: true });
-        }).catch(function () { msg.textContent = "Could not reach the server."; });
-      }
-      d.querySelector(".go").onclick = go; inp.addEventListener("keydown", function (e) { if (e.key === "Enter") go(); });
-    });
+    var d = document.createElement("div"); d.className = "sh-offline-toast no-print"; d.setAttribute("role", "status"); d.style.cssText = "display:flex;gap:10px;align-items:center;flex-wrap:wrap";
+    var t = document.createElement("span"); t.textContent = "Sign in again to send the changes waiting on this device.";
+    var go = document.createElement("a"); go.href = "/login"; go.className = "btn btn-sm btn-primary"; go.textContent = "Sign in";
+    var later = document.createElement("button"); later.type = "button"; later.className = "btn btn-sm btn-outline-secondary"; later.textContent = "Later";
+    later.onclick = function () { d.remove(); setTimeout(function () { loginPrompt = false; }, 120000); };
+    d.appendChild(t); d.appendChild(go); d.appendChild(later); document.body.appendChild(d);
   }
   core.on("duplicate", function () { toast("This is already saved on this device and waiting to be sent."); });
   core.on("status", function (s) { if (s.needsLogin && s.online) promptServerLogin(); });
@@ -209,20 +201,38 @@
       });
     }).catch(function () {}).then(function () { if (thenGo) location.href = thenGo; });
   }
+  /* V152: end this person's offline access on this device (sign-out, or the server says the session ended / was revoked). Waiting changes are kept. */
+  function swAsk(msg) {
+    if (!("serviceWorker" in navigator)) return Promise.resolve();
+    return navigator.serviceWorker.ready.then(function (reg) {
+      return new Promise(function (resolve) {
+        var ch = new MessageChannel(); ch.port1.onmessage = function () { resolve(); }; setTimeout(resolve, 3000);
+        if (reg.active) reg.active.postMessage(msg, [ch.port2]); else resolve();
+      });
+    }).catch(function () {});
+  }
+  function endAccess(revoked) {
+    return core.forgetAccess(fingerprint, { revoked: !!revoked }).then(function (r) {
+      return swAsk({ type: "LOCK" }).then(function () { return r.purged ? swAsk({ type: "PURGE_USER", fingerprint: fingerprint }) : null; });
+    }).catch(function () {});
+  }
   document.addEventListener("click", function (ev) {
     var a = ev.target.closest && ev.target.closest('a[href$="/logout"]');
     if (!a || !signedIn) return;
     var s = core.state(), n = s.pending + s.failed + s.conflicts;
     if (n && !window.confirm("You have " + n + " change(s) that have not reached the server. They stay safely (encrypted) on this device and will sync the next time you sign in with a connection. Sign out now?")) { ev.preventDefault(); return; }
     ev.preventDefault();
-    lockNow(s.online ? a.href : "/offline");                  // offline: no server to tell; the offline sign-in page is shown
+    /* offline there is no server to tell: remember the sign-out and finish it (the server session is closed) as soon as it is reachable */
+    var off = !s.online, mark = off ? core.metaSet("signoutPending", 1) : Promise.resolve();
+    mark.then(function () { return endAccess(false); }).then(function () { location.href = off ? "/login" : a.href; });
   }, true);
 
   /* ---------- offline idle lock: after 30 minutes without use while offline, the password is needed again ---------- */
-  var IDLE_MS = 30 * 60 * 1000, lastTouch = 0;
+  var IDLE_MS = 0, lastTouch = 0;                        // V152: off unless the server asks for it (OFFLINE_IDLE_LOCK_MINUTES); nobody is locked out by default
+  core.ready.then(function () { return core.metaGet("idleMinutes"); }).then(function (m) { IDLE_MS = (parseInt(m, 10) || 0) * 60000; }).catch(function () {});
   function touch() { var t = Date.now(); if (t - lastTouch > 20000) { lastTouch = t; try { localStorage.setItem("sh-last-active", String(t)); } catch (e) {} } }
   ["click", "keydown", "touchstart", "scroll"].forEach(function (n) { document.addEventListener(n, touch, { passive: true, capture: true }); });
-  function idleExpired() { var t = 0; try { t = parseInt(localStorage.getItem("sh-last-active"), 10) || 0; } catch (e) {} return t && Date.now() - t > IDLE_MS; }
+  function idleExpired() { var t = 0; try { t = parseInt(localStorage.getItem("sh-last-active"), 10) || 0; } catch (e) {} return !!(IDLE_MS && t && Date.now() - t > IDLE_MS); }
   setInterval(function () { if (signedIn && !core.state().online && idleExpired()) lockNow("/offline"); }, 60000);
 
   /* ---------- Sync Center: "this device" panel ---------- */
@@ -394,13 +404,19 @@
           if (idleExpired()) { lockNow("/offline"); return; }
           gate(); return;
         }
-        return core.sessionInfo().then(function (info) {
-          if (!info.authenticated) return;
-          var aliases = handoff ? [core.aliasOf(handoff.u, handoff.s), core.aliasOf(info.username, handoff.s)] : [];
-          var step = handoff ? core.enrollOrUnlock(fingerprint, aliases, handoff.p) : Promise.resolve();
-          return step.then(function () { return core.crypto.enabled ? core.crypto.isUnlocked(fingerprint) : true; }).then(function (ok) {
-            if (core.crypto.enabled && !ok) { swSend({ type: "SET_USER", fingerprint: fingerprint }); promptUnlock(info); return; }
-            afterUnlocked();
+        return core.flushSignout().then(function (done) {
+          if (done) { return endAccess(false).then(function () { location.replace("/login"); }); }       // a sign-out made offline is now completed on the server
+          return core.sessionInfo().then(function (info) {
+            /* V152: the server is the judge once it is reachable. If it no longer knows this person (session ended, account or school revoked),
+               their offline access ends here and now and the normal sign-in page is shown - nothing keeps working on an old pass. */
+            if (!info.authenticated) { return endAccess(true).then(function () { location.replace("/login"); }); }
+            var aliases = handoff ? [core.aliasOf(handoff.u, handoff.s), core.aliasOf(info.username, handoff.s)] : [core.aliasOf(info.username, "")];
+            var step = handoff ? core.adoptEnrollment(fingerprint, aliases) : Promise.resolve();
+            /* the session is confirmed by the server, so the device key is made / opened silently - no password is asked for */
+            return step.then(function () { return core.ensureDeviceAccess(fingerprint, aliases); }).then(function (r) {
+              if (!r.ok && r.reason === "locked-pending") { swSend({ type: "SET_USER", fingerprint: fingerprint }); promptUnlock(info); return; }   // rare: an older password-protected key with changes still waiting
+              afterUnlocked();
+            });
           });
         });
       });
