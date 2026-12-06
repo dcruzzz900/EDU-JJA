@@ -35,3 +35,10 @@ python tests/v152_seamless_auth_scenarios.py   # cookie properties, server-side 
 python tests/v152_seamless_e2e.py              # real Chromium: one sign-in -> closed browser -> offline -> auto-sync -> revoke -> sign-out
 python tests/test_seamless_auth_contract.py    # no password in storage, no password dialog in the normal flow
 ```
+
+## Fix: "You don't have access to that teacher timetable" appearing on unrelated pages
+The silent offline download follows every link of every page it saves, including pages a teacher may not open (other teachers' timetables).
+The server refused those with a flashed message stored in the session cookie, which then appeared on the next page the person actually opened; the crawl's
+parallel responses could also overwrite the cookie and change a form's security token ("That page was open too long or changed").
+Crawl requests now carry `X-SH-Prepare: 1` and the server never sets the session cookie on a response to such a request
+(`_PrepareLeavesSessionAlone` in `app.py`). Covered by `tests/v152_seamless_auth_scenarios.py` (section 4) and `tests/js/service_worker_test.js`.
