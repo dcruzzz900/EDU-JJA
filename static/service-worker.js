@@ -140,6 +140,69 @@ async function setActiveUser(fp) {
 }
 
 /* ---- the person's key lives in IndexedDB only while they are signed in (see offline-core.js) ---- */
+/* V152: offline access of a remembered person = their key is on this device AND the server confirmed their session within the allowed
+   window (the page stamps 'verifiedAt' every time the server says "signed in"; sign-out, an ended or revoked session clear it).
+   After that window the worker stops serving their pages until they are online and verified again. */
+function metaValue(key) {
+  return new Promise((resolve) => {
+    try {
+      const r = indexedDB.open('sh-offline-v1');
+      r.onerror = () => resolve(undefined);
+      r.onsuccess = () => {
+        const db = r.result; db.onversionchange = () => db.close();
+        try {
+          if (!db.objectStoreNames.contains('meta')) { db.close(); return resolve(undefined); }
+          const g = db.transaction('meta').objectStore('meta').get(key);
+          g.onsuccess = () => { db.close(); resolve(g.result); };
+          g.onerror = () => { db.close(); resolve(undefined); };
+        } catch (e) { db.close(); resolve(undefined); }
+      };
+    } catch (e) { resolve(undefined); }
+  });
+}
+function setMetaValue(key, value) {
+  return new Promise((resolve) => {
+    try {
+      const r = indexedDB.open('sh-offline-v1');
+      r.onerror = () => resolve(false);
+      r.onsuccess = () => {
+        const db = r.result; db.onversionchange = () => db.close();
+        try {
+          if (!db.objectStoreNames.contains('meta')) { db.close(); return resolve(false); }
+          const t = db.transaction('meta', 'readwrite'); t.objectStore('meta').put(value, key);
+          t.oncomplete = () => { db.close(); resolve(true); }; t.onerror = t.onabort = () => { db.close(); resolve(false); };
+        } catch (e) { db.close(); resolve(false); }
+      };
+    } catch (e) { resolve(false); }
+  });
+}
+/* The server answered a protected page with its sign-in page: the session ended (expired, signed out elsewhere, account or school revoked).
+   That person's offline access ends HERE - their saved pages are deleted and nothing of theirs is served again until the server signs them in.
+   (Changes still waiting are untouched: they live in IndexedDB and are sent after the next sign-in.) */
+async function endAccessFor(fp) {
+  if (!fp) return;
+  await setMetaValue('verifiedAt:' + fp, 0);
+  try { await caches.delete(PAGE_PREFIX + fp); } catch (e) { /* ignore */ }
+  await setActiveUser('');
+  await broadcast({ type: 'ACCESS_ENDED' });
+}
+let lastSessionProbe = 0;
+async function checkSessionAfterRedirect() {
+  const user = await activeUser(); if (!user || Date.now() - lastSessionProbe < 30000) return; lastSessionProbe = Date.now();
+  try {
+    const r = await fetchT(new Request('/api/sync/session', { credentials: 'same-origin', cache: 'no-store' }), 4000), j = await r.json();
+    if (j && j.authenticated === false) await endAccessFor(user);                // the server no longer knows this person (ended / revoked / signed out elsewhere)
+  } catch (e) { /* unreachable or unreadable: say nothing, change nothing */ }
+}
+async function accessOk(fp) {
+  if (!fp) return false;
+  const v = await metaValue('verifiedAt:' + fp), days = (await metaValue('windowDays')) || 7;
+  return !!v && Date.now() - v <= days * 86400000;
+}
+async function accessKey(fp) {                                              // the person's key, but only while their offline access is valid
+  const key = await unlockedKey(fp);
+  return key && (await accessOk(fp)) ? key : null;
+}
 function unlockedKey(fp) {
   return new Promise((resolve) => {
     if (!fp) return resolve(null);
@@ -335,7 +398,7 @@ async function sealedFetch(request, kind) {
     }
     return res;
   } catch (err) {
-    const user = await activeUser(), key = await unlockedKey(user);
+    const user = await activeUser(), key = await accessKey(user);
     if (user && key) { const hit = await getPage(user, key, path); if (hit) return hit; }
     return kind === 'api' ? new Response(JSON.stringify({ ok: false, offline: true }), { status: 503, headers: { 'Content-Type': 'application/json' } }) : new Response('', { status: 504 });
   }
@@ -348,6 +411,9 @@ async function handleNavigation(request) {
   try {
     const res = await Promise.race([fetch(request), timeout(NAV_TIMEOUT_MS)]);
     if (isLogin && res.status < 500) refreshLoginShell(false);                 // the server answered: keep the anonymous copy fresh
+    /* A protected page was redirected. For a browser navigation the worker only sees an "opaque" redirect (it cannot read where it points), so
+       ask the server directly whether this person still has a session; if not, their offline access ends now. Throttled: at most every 30 s. */
+    if (cacheable && !isLogin && (res.type === 'opaqueredirect' || (res.redirected && new URL(res.url).pathname === LOGIN_PATH))) await checkSessionAfterRedirect();
     if (cacheable && res.ok && !res.redirected) {
       const tag = res.headers.get('X-SH-User'), user = await activeUser();
       if (tag && user && tag === user) {
@@ -357,9 +423,10 @@ async function handleNavigation(request) {
     }
     return res;
   } catch (err) {
-    let user = '', key = null;
+    let user = await activeUser(), key = user ? await accessKey(user) : null;
+    /* V152: a remembered person with valid offline access is never shown the sign-in page: it opens their dashboard instead */
+    if (isLogin && user && key) return Response.redirect(new URL('/dashboard', self.location.origin).href, 302);
     if (cacheable) {
-      user = await activeUser(); key = await unlockedKey(user);
       if (user && key) {
         let page = await getPage(user, key, path);
         if (!page && url.pathname === '/') page = await getPage(user, key, '/dashboard');     // the installed app's start URL opens the dashboard offline
