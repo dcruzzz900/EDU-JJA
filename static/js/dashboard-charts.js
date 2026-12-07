@@ -30,12 +30,13 @@
   }
 
   function scales(max) {
-    var y = { beginAtZero: true, grid: { color: grid() }, ticks: { color: ink() } };
-    if (max) y.max = max;
-    return { y: y, x: { grid: { display: false }, ticks: { color: ink() } } };
+    var K = window.ShChartKit;
+    var y = { beginAtZero: true, grace: "8%", grid: { color: grid() }, ticks: { color: ink(), precision: 0 } };
+    if (max) { y.max = max; y.grace = 0; }
+    return { y: y, x: { grid: { display: false }, ticks: { color: ink(), autoSkip: false, maxRotation: 0, minRotation: 0, callback: function (v) { var l = this.getLabelForValue(v); return K ? K.wrap(l, 12) : l; } } } };
   }
   function opts(extra) {
-    var o = { responsive: true, maintainAspectRatio: false, scales: scales(), plugins: { legend: { position: "top", labels: { boxWidth: 12, font: { size: 11 }, color: ink() } } } };
+    var o = { responsive: true, maintainAspectRatio: false, layout: { padding: { top: 18, right: 8 } }, scales: scales(), plugins: { legend: { position: "top", labels: { boxWidth: 12, font: { size: 11 }, color: ink(), usePointStyle: true, padding: 14 } } } };
     return Object.assign(o, extra || {});
   }
 
@@ -91,9 +92,13 @@
   }
   function enrolment(d) {
     var c = el("chartEnrolment"); if (!c) return;
-    if (d.enrolmentLabels && d.enrolmentLabels.length) growWrap(c, d.enrolmentLabels.length, 64, 0);
-    upsert("chartEnrolment", d.enrolmentLabels, { type: "bar", data: { labels: d.enrolmentLabels, datasets: [
-      { label: "Students", data: d.enrolmentCount, backgroundColor: COLOR_ENROLMENT, borderRadius: 4 }] }, options: opts({ plugins: { legend: { display: false } } }) });
+    if (d.enrolmentLabels && d.enrolmentLabels.length) growWrap(c, d.enrolmentLabels.length, d.enrolmentBoys ? 112 : 64, 0);
+    var sets = d.enrolmentBoys ? [
+      { label: "Boys", data: d.enrolmentBoys, backgroundColor: "#2563eb", borderRadius: 3 },
+      { label: "Girls", data: d.enrolmentGirls, backgroundColor: "#db2777", borderRadius: 3 },
+      { label: "Total", data: d.enrolmentCount, backgroundColor: "#d97706", borderRadius: 3 }] :
+      [{ label: "Students", data: d.enrolmentCount, backgroundColor: COLOR_ENROLMENT, borderRadius: 4 }];
+    upsert("chartEnrolment", d.enrolmentLabels, { type: "bar", data: { labels: d.enrolmentLabels, datasets: sets }, options: opts({ plugins: { legend: { display: sets.length > 1, position: "top", labels: { boxWidth: 12, usePointStyle: true, color: ink() } } } }) });
   }
   function academicTrend(d) {
     var c = el("chartAcademicTrend"); if (!c) return;

@@ -13,18 +13,19 @@
   function fsize() { return Math.max(11, Math.round(parseFloat(getComputedStyle(document.documentElement).fontSize) * 0.78)); }
 
   function options(spec) {
-    var f = fsize(), multi = spec.datasets.length > 1;
-    if (spec.type === "doughnut") return { responsive: true, maintainAspectRatio: false, cutout: "58%",
-      plugins: { legend: { position: "bottom", labels: { color: ink(), font: { size: f }, boxWidth: 12 } }, tooltip: { bodyFont: { size: f }, titleFont: { size: f } } } };
-    return { responsive: true, maintainAspectRatio: false, interaction: { mode: "index", intersect: false },
-      scales: { x: { stacked: !!spec.stacked, grid: { display: false }, ticks: { color: ink(), font: { size: f }, maxRotation: 50, autoSkip: true } },
-                y: { stacked: !!spec.stacked, beginAtZero: true, grid: { color: grid() }, ticks: { color: ink(), font: { size: f }, precision: 0 } } },
-      plugins: { legend: { display: multi, position: "top", labels: { color: ink(), font: { size: f }, boxWidth: 12 } }, tooltip: { bodyFont: { size: f }, titleFont: { size: f } } } };
+    var f = fsize(), multi = spec.datasets.length > 1, K = window.ShChartKit;
+    if (spec.type === "doughnut") return { responsive: true, maintainAspectRatio: false, cutout: "58%", layout: { padding: 6 },
+      plugins: { legend: { position: "bottom", labels: { color: ink(), font: { size: f }, boxWidth: 12, padding: 10, generateLabels: K ? K.doughnutLabels : undefined } }, tooltip: { bodyFont: { size: f }, titleFont: { size: f } } } };
+    return { responsive: true, maintainAspectRatio: false, interaction: { mode: "index", intersect: false }, font: { size: f }, layout: { padding: { top: 18, right: 8 } },
+      scales: { x: { stacked: !!spec.stacked, grid: { display: false }, ticks: { color: ink(), font: { size: f }, autoSkip: false, maxRotation: 0, minRotation: 0,
+                       callback: function (v) { var l = this.getLabelForValue(v); return K ? K.wrap(l, 12) : l; } } },
+                y: { stacked: !!spec.stacked, beginAtZero: true, grace: "8%", grid: { color: grid() }, ticks: { color: ink(), font: { size: f }, precision: 0 } } },
+      plugins: { legend: { display: multi, position: "top", labels: { color: ink(), font: { size: f }, boxWidth: 12, usePointStyle: true, padding: 14 } }, tooltip: { bodyFont: { size: f }, titleFont: { size: f } } } };
   }
   function datasets(spec) {
     return spec.datasets.map(function (d, i) {
       if (spec.type === "doughnut") return { label: d.label, data: d.data, backgroundColor: DONUT.slice(0, d.data.length), borderWidth: 0 };
-      var c = PALETTE[i % PALETTE.length];
+      var c = ({ Boys: "#2563eb", Girls: "#db2777", Total: "#d97706" })[d.label] || PALETTE[i % PALETTE.length];
       return spec.type === "line" ? { label: d.label, data: d.data, borderColor: c, backgroundColor: c + "33", fill: true, tension: 0.3, pointRadius: 3 }
                                   : { label: d.label, data: d.data, backgroundColor: c, borderRadius: 4, maxBarThickness: 46 };
     });
@@ -35,6 +36,7 @@
     if (spec.empty) { if (registry[spec.id]) { registry[spec.id].destroy(); delete registry[spec.id]; } if (body) body.hidden = true; if (empty) { empty.textContent = spec.empty; empty.hidden = false; } return; }
     if (body) body.hidden = false; if (empty) empty.hidden = true;
     canvas.setAttribute("data-rc-spec", JSON.stringify(spec));
+    if (window.ShChartKit && spec.type !== "doughnut") window.ShChartKit.grow(body, spec.labels.length, spec.datasets.length, 28);
     var cfg = { type: spec.type, data: { labels: spec.labels, datasets: datasets(spec) }, options: options(spec) };
     if (registry[spec.id]) { var c = registry[spec.id]; c.data = cfg.data; c.options = cfg.options; c.update(); } else registry[spec.id] = new Chart(canvas, cfg);
   }
