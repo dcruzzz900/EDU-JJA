@@ -602,9 +602,10 @@ def register_v63(app, h):
         statuses = all_status_names(conn, school_id)
         students = conn.execute("SELECT s.id,s.first_name,s.last_name,s.admission_no,s.status,c.name class_name FROM students s JOIN classes c ON c.id=s.class_id WHERE c.school_id=? ORDER BY c.name,s.last_name", (school_id,)).fetchall()
         suggestion = next_admission_number(conn, school_id)
+        staff_stats = h["staff_statistics"](conn, school_id)
         conn.close()
         _rc_conn = get_db(); _rc = role_charts.registrar_specs(_rc_conn, school_id); _rc_conn.close()
-        return render_template("registrar_dashboard.html", role_charts=_rc, counts=counts, recent=recent, history=history, classes=classes, statuses=statuses,
+        return render_template("registrar_dashboard.html", staff_stats=staff_stats, role_charts=_rc, counts=counts, recent=recent, history=history, classes=classes, statuses=statuses,
                                students=students, suggestion=suggestion, student_full_name=student_full_name)
 
     @app.route("/registrar/register", methods=["POST"])

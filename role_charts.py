@@ -76,8 +76,15 @@ def registrar_specs(conn, school_id, today=None):
         if d not in idx or s in ("active", ""):
             continue
         (trans if s.startswith("transfer") else wd if s.startswith("withdr") else other)[idx[d]] += 1
-    cls = conn.execute("SELECT c.name, COUNT(s.id) n FROM classes c LEFT JOIN students s ON s.class_id=c.id AND s.is_active=1 AND COALESCE(s.is_deleted,0)=0 "
-                       "WHERE c.school_id=? GROUP BY c.id ORDER BY c.name", (school_id,)).fetchall()
+    from class_order import sort_classes
+    tally = {}
+    for r in conn.execute("SELECT s.class_id cid, UPPER(TRIM(COALESCE(s.gender,''))) g, COUNT(*) n FROM students s JOIN classes c ON c.id=s.class_id "
+                          "WHERE c.school_id=? AND s.is_active=1 AND COALESCE(s.is_deleted,0)=0 GROUP BY s.class_id, UPPER(TRIM(COALESCE(s.gender,'')))", (school_id,)).fetchall():
+        tally.setdefault(r["cid"], {})[r["g"]] = r["n"]
+    cls = sort_classes(conn.execute("SELECT id, name FROM classes WHERE school_id=?", (school_id,)).fetchall())
+    boys = [tally.get(c["id"], {}).get("M", 0) + tally.get(c["id"], {}).get("MALE", 0) for c in cls]
+    girls = [tally.get(c["id"], {}).get("F", 0) + tally.get(c["id"], {}).get("FEMALE", 0) for c in cls]
+    nogender = sum(sum(v for k, v in tally.get(c["id"], {}).items() if k not in ("M", "F", "MALE", "FEMALE")) for c in cls)
     labels = [_label(m) for m in months]
     note = f" {undated} student(s) have no admission date recorded and are not shown." if undated else ""
     return [
@@ -85,8 +92,9 @@ def registrar_specs(conn, school_id, today=None):
         _spec("rcMovements", "Transfers and withdrawals", "bar", labels,
               [{"label": "Transferred", "data": trans}, {"label": "Withdrawn", "data": wd}, {"label": "Other status changes", "data": other}],
               subtitle="Status changes recorded in the student status history.", stacked=True),
-        _spec("rcEnrolment", "Student enrolment by class", "bar", [r["name"] for r in cls], [{"label": "Active students", "data": [r["n"] for r in cls]}],
-              subtitle="Current active enrolment."),
+        _spec("rcEnrolment", "Student enrolment by class", "bar", [c["name"] for c in cls],
+              [{"label": "Boys", "data": boys}, {"label": "Girls", "data": girls}, {"label": "Total", "data": [b + g for b, g in zip(boys, girls)]}],
+              subtitle="Current active enrolment, in school order. Total = Boys + Girls." + (f" {nogender} student(s) with no gender recorded are not counted." if nogender else "")),
     ]
 
 

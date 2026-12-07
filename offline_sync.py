@@ -671,6 +671,7 @@ def _apply_score(conn, c):
     with current_app.test_client() as client:
         with client.session_transaction() as s:
             s.update(dict(session))
+            s["_conflict_approval"] = c["id"]      # internal client only: lets an admin apply THIS conflict's score (see _approved_conflict_override)
         resp = client.post(f"/api/scores/{payload['class_id']}/{payload['subject_id']}/row", json=body,
                            headers={"X-CSRF-Token": session.get("_csrf_token", "")})
         data = resp.get_json(silent=True) or {}

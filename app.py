@@ -25,7 +25,7 @@ from db import (
     get_db, init_db, grade_for, get_school, INSTANCE_DIR, table_exists, ensure_school_v61_defaults, generate_school_id, get_result_display, RESULT_BOOL_SETTINGS, RESULT_TEMPLATES,
     FONT_SCALE_FACTORS, PAGE_ORIENTATIONS, FONT_SCALE_CHOICES,
     PAPER_SIZES, PAPER_SIZE_CHOICES, CUSTOM_MM_MIN, CUSTOM_MM_MAX, paper_dims_mm,
-    POSITION_LABELS, FULL_ACCESS_POSITIONS, form_teacher_class_ids,
+    POSITION_LABELS, FULL_ACCESS_POSITIONS, SCHOOL_MANAGER_ROLES, form_teacher_class_ids,
     can_view_all_results, can_view_class_results, student_full_name,
     seed_school_defaults, upsert_enrollment, log_audit,
     get_visible_notifications, get_unread_notification_count,
@@ -1219,6 +1219,10 @@ def save_score(conn, student_id, subject_id, term_id, ca1, ca2, ca3, exam, user_
         "WHERE st.id=?", (subject_id, term_id, student_id)).fetchone()
     if not ctx or ctx["school_id"] != current_school_id():
         raise ScoreChangeError("That student, subject or term does not belong to your school.")
+    # Defense in depth: even if a screen or API forgot to check, only the assigned subject teacher can write (see score_write_denial).
+    _denied = score_write_denial(conn, ctx["class_id"], subject_id, user_id)
+    if _denied:
+        raise ScoreChangeError(_denied)
     lock_state = v63_core.publication_status(conn, ctx["school_id"], ctx["class_id"], term_id)
     if lock_state in v63_core.LOCKED_STATES:
         raise ScoreChangeError(
@@ -1348,6 +1352,116 @@ def get_accessible_class_ids(conn, role, position, user_id):
     if can_view_all_results(role, position):
         return "all"
     return form_teacher_class_ids(conn, user_id)
+
+
+# ---------- senior staff, score permissions, and "my classes" ----------
+# RBAC role names that give school-wide OVERSIGHT (view everything, never write other people's scores).
+SENIOR_RBAC_ROLES = {"Principal", "Head Teacher", "Vice Principal", "Vice Principal / Deputy Principal", "Deputy Head",
+                     "Examination Officer", "Examination/Result Officer"}
+# ...and the ones whose dashboards also show the staff-statistics card (oversight + the Registrar who keeps the school's records).
+STAFF_STATS_RBAC_ROLES = SENIOR_RBAC_ROLES | {"Registrar / Admissions Officer"}
+
+
+def _held_roles(conn):
+    """Position + every active RBAC role of the signed-in staff member, read fresh from the database (never from a stale session)."""
+    held = set()
+    uid, sid_ = session.get("user_id"), current_school_id()
+    if not uid or not sid_:
+        return held, None
+    u = conn.execute("SELECT position, rbac_role FROM users WHERE id=? AND school_id=?", (uid, sid_)).fetchone()
+    position = u["position"] if u else None
+    if u and u["rbac_role"]:
+        held.add(canonical_rbac_role(u["rbac_role"]))
+    for a in active_role_assignments(conn, uid, sid_):
+        held.add(canonical_rbac_role(a["role"]))
+    return held, position
+
+
+def is_senior_staff(conn):
+    """School Admin / Sub-Admin, or a Principal / Vice Principal / Exam Officer (by position or by RBAC role). These people OVERSEE the
+    school: they may view scores for every class and subject, but they get no write access from that alone (see score_write_denial)."""
+    role = session.get("role")
+    if role in SCHOOL_MANAGER_ROLES:
+        return True
+    if role != "teacher":
+        return False
+    held, position = _held_roles(conn)
+    return position in FULL_ACCESS_POSITIONS or bool(held & SENIOR_RBAC_ROLES)
+
+
+def shows_staff_stats(conn):
+    """Which dashboards carry the Total Staff card: admins, senior staff (Principal / VP / Exam Officer) and the Registrar."""
+    if is_senior_staff(conn):
+        return True
+    if session.get("role") != "teacher":
+        return False
+    held, _ = _held_roles(conn)
+    return bool(held & STAFF_STATS_RBAC_ROLES)
+
+
+def _approved_conflict_override(conn, class_id, subject_id):
+    """The ONE exception to "only the assigned teacher writes": a School Admin / Sub-Admin approving "apply the offline version" of an
+    open score conflict. offline_sync._apply_score replays the saved entry through the real score route inside an internal client whose
+    (server-signed, never browser-supplied) session carries `_conflict_approval` = the conflict id. It is honoured only when that conflict
+    is still open, belongs to this school, is a score conflict, and names exactly this class, subject and student, so it can never be
+    used to write anything else. Result locks, score ranges and the audit trail still apply to the replay."""
+    cid = session.get("_conflict_approval")
+    if not cid or session.get("role") not in ("admin", "sub_admin"):
+        return False
+    row = conn.execute("SELECT kind, client_payload FROM sync_conflicts WHERE id=? AND school_id=? AND resolved=0",
+                       (cid, current_school_id())).fetchone()
+    if not row or row["kind"] != "score":
+        return False
+    try:
+        pl = json.loads(row["client_payload"] or "{}")
+        want_student = (pl.get("body") or {}).get("student_id")
+        got_student = (request.get_json(silent=True) or {}).get("student_id")
+        return (int(pl.get("class_id")) == int(class_id) and int(pl.get("subject_id")) == int(subject_id)
+                and want_student is not None and int(want_student) == int(got_student))
+    except (TypeError, ValueError):
+        return False
+
+
+def score_write_denial(conn, class_id, subject_id, user_id=None):
+    """THE rule for who may write a score; returns None when the person may, otherwise a short reason.
+
+    A score can be entered, changed or cleared only by the person ASSIGNED to that subject in that class (class_subjects.teacher_id) and
+    only while their RBAC scope allows editing it. Holding the Admin, Sub-Admin, Principal, Vice Principal or Exam Officer role does NOT
+    by itself grant this: those roles are view-only on scores unless the person has also been explicitly assigned the subject, and then
+    only for that subject and class. Teachers therefore can never touch another teacher's scores. The check also fixes the tenant: the
+    class, the subject and the person must all belong to the current school.
+    Every score write path (form, JSON row API, CSV import, save_score itself) calls this, so it holds even if a screen is bypassed.
+    Result locks / approval states are separate and still enforced by the callers (v63_core.publication_status)."""
+    uid = user_id if user_id is not None else session.get("user_id")
+    school = current_school_id()
+    cs = conn.execute(
+        "SELECT cs.teacher_id, c.school_id AS class_school, c.level AS class_level, s.school_id AS subject_school "
+        "FROM class_subjects cs JOIN classes c ON c.id=cs.class_id JOIN subjects s ON s.id=cs.subject_id "
+        "WHERE cs.class_id=? AND cs.subject_id=?", (class_id, subject_id)).fetchone()
+    if not cs or cs["class_school"] != school or cs["subject_school"] != school:
+        return "This subject is not assigned to this class."
+    if (not uid or cs["teacher_id"] != uid) and not _approved_conflict_override(conn, class_id, subject_id):
+        return ("Only the teacher assigned to this subject and class can enter or change its scores. "
+                "Administrators and senior staff can view scores but cannot edit them unless they are assigned the subject.")
+    if not can_access_scope(uid, school, "edit", school_level=cs["class_level"], class_id=class_id, subject_id=subject_id):
+        return "You do not have permission to enter scores for this class and subject."
+    return None
+
+
+def teacher_assigned_classes(conn, school_id, user_id):
+    """Every class assigned to this staff member RIGHT NOW (read live, so a change by the admin shows on the next page view):
+    classes they are Form Teacher of, and classes where they are the assigned subject teacher (with those subjects).
+    Scoped to the school; returned in school order (SS1 Science 1 ... SS3 Commercial)."""
+    out = {}
+    for c in conn.execute("SELECT id, name, category FROM classes WHERE school_id=? AND form_teacher_id=?", (school_id, user_id)).fetchall():
+        out[c["id"]] = {"id": c["id"], "name": c["name"], "category": c["category"], "is_form": True, "subjects": []}
+    for r in conn.execute(
+            "SELECT c.id, c.name, c.category, s.id AS subject_id, s.name AS subject_name FROM class_subjects cs "
+            "JOIN classes c ON c.id=cs.class_id JOIN subjects s ON s.id=cs.subject_id "
+            "WHERE cs.teacher_id=? AND c.school_id=? AND s.school_id=? ORDER BY s.name", (user_id, school_id, school_id)).fetchall():
+        e = out.setdefault(r["id"], {"id": r["id"], "name": r["name"], "category": r["category"], "is_form": False, "subjects": []})
+        e["subjects"].append({"id": r["subject_id"], "name": r["subject_name"]})
+    return sorted(out.values(), key=lambda e: class_sort_key(e["name"]))
 
 
 def require_cumulative_enabled(conn):
@@ -1493,6 +1607,7 @@ app.jinja_env.filters["contrast_ink"] = contrast_ink
 
 import branding_backgrounds
 import role_charts
+from class_order import class_sort_key, sort_classes, level_label   # one school-order for every chart and table
 from passport_fit import save_passport, fit_passport, fit_logo   # V107: passport photographs
 from identity_rules import GENDER_CODES, GENDER_LABELS, normalise_gender, parse_dob, identity_errors   # V107: the one DOB + Gender rule
 
@@ -2799,19 +2914,64 @@ def student_recent_activities(conn, school_id, student, limit=10):
 
 
 def enrolment_by_class(conn, school_id, class_ids=None):
-    """Active-student headcount per class, for an 'Enrolment by Class Level' chart. Ordered by
-    class name, which already sorts correctly for the JSS1..SSS3-style naming this app's own
-    fixtures and docs use throughout. class_ids optionally restricts this to a staff member's
-    own accessible classes, rather than the whole school."""
-    classes = conn.execute("SELECT id, name FROM classes WHERE school_id=? ORDER BY name", (school_id,)).fetchall()
+    """Active-student headcount per class, split by gender, for the "Enrolment by Class" grouped bar chart.
+
+    Rows come back in SCHOOL ORDER (class_order.class_sort_key: level, then Science / Art / Commercial, then arm), not alphabetical.
+    boys + girls == total ALWAYS (total is defined as that sum, so the chart can never show a Total that disagrees with its two
+    bars). Students whose gender is not recorded cannot be placed in either bar; they are reported in `unspecified` (and the
+    all-student headcount in `count`) so the page can say so instead of silently hiding them. One grouped query, not one per class.
+    class_ids optionally restricts this to a staff member's own accessible classes, rather than the whole school."""
+    classes = conn.execute("SELECT id, name FROM classes WHERE school_id=?", (school_id,)).fetchall()
     if class_ids is not None:
         allowed = set(class_ids)
         classes = [c for c in classes if c["id"] in allowed]
+    tally = {}
+    for r in conn.execute(
+            "SELECT s.class_id AS cid, UPPER(TRIM(COALESCE(s.gender,''))) AS g, COUNT(*) AS n FROM students s "
+            "JOIN classes c ON c.id=s.class_id WHERE c.school_id=? AND s.is_active=1 AND COALESCE(s.is_deleted,0)=0 "
+            "GROUP BY s.class_id, UPPER(TRIM(COALESCE(s.gender,'')))", (school_id,)).fetchall():
+        tally.setdefault(r["cid"], {})[r["g"]] = r["n"]
     out = []
-    for c in classes:
-        n = conn.execute("SELECT COUNT(*) c FROM students WHERE class_id=? AND is_active=1", (c["id"],)).fetchone()["c"]
-        out.append({"class_id": c["id"], "class_name": c["name"], "count": n})
+    for c in sort_classes(classes):
+        t = tally.get(c["id"], {})
+        boys = t.get("M", 0) + t.get("MALE", 0)
+        girls = t.get("F", 0) + t.get("FEMALE", 0)
+        everyone = sum(t.values())
+        out.append({"class_id": c["id"], "class_name": c["name"], "boys": boys, "girls": girls, "total": boys + girls,
+                    "unspecified": everyone - boys - girls, "count": everyone})
     return out
+
+
+def _level_groups(rows):
+    """Consecutive classes that share a level (SS1, SS2, SS3 ...) as chart bands, each with its head-count (boys + girls). Empty when
+    the bands would add nothing (a single level, or every class its own level) so small schools get a clean chart."""
+    out = []
+    for i, r in enumerate(rows):
+        lv = level_label(r["class_name"])
+        if out and out[-1]["label"] == lv:
+            out[-1]["end"] = i
+            out[-1]["_n"] += r["total"]
+        else:
+            out.append({"label": lv, "start": i, "end": i, "_n": r["total"]})
+    if len(out) < 2 or len(out) == len(rows):
+        return []
+    for g in out:
+        g["sub"] = f"{g.pop('_n'):,} students"
+    return out
+
+
+def enrolment_chart_payload(rows):
+    """The JSON the grouped Enrolment-by-Class chart draws (client: ShCharts.grouped). Built ONLY from enrolment_by_class() rows."""
+    return {
+        "labels": [r["class_name"] for r in rows],
+        "series": [{"name": "Boys", "values": [r["boys"] for r in rows]},
+                   {"name": "Girls", "values": [r["girls"] for r in rows]},
+                   {"name": "Total", "values": [r["total"] for r in rows]}],
+        "unspecified": sum(r["unspecified"] for r in rows),
+        "groups": _level_groups(rows),
+        "label": "Enrolment by class: boys, girls and total",
+        "empty": "No students enrolled yet.",
+    }
 
 
 def _attendance_day_buckets(conn, where_sql, params, days=7):
@@ -2874,12 +3034,12 @@ def all_classes_performance(conn, school_id, term_id, class_ids=None):
     zero assessed students so it's never unfairly flagged), this is for a chart that should show
     every class's bar, with a genuine gap/zero where there's simply no data yet rather than
     silently omitting that class from the picture."""
-    classes = conn.execute("SELECT id, name FROM classes WHERE school_id=? ORDER BY name", (school_id,)).fetchall()
+    classes = conn.execute("SELECT id, name FROM classes WHERE school_id=?", (school_id,)).fetchall()
     if class_ids is not None:
         allowed = set(class_ids)
         classes = [c for c in classes if c["id"] in allowed]
     out = []
-    for c in classes:
+    for c in sort_classes(classes):
         stats = class_term_result_stats(conn, school_id, c["id"], term_id)
         out.append({"class_name": c["name"], "avg_score": stats["avg_score"], "pass_rate": stats["pass_rate"]})
     return out
@@ -2890,32 +3050,50 @@ def top_performing_students(conn, school_id, term_id, limit=5, class_ids=None):
     whatever subjects they have scores in this term (the same compute_total/grade_for
     convention class_term_result_stats already uses for a class), highest first. class_ids
     optionally restricts this to a staff member's own accessible classes rather than the whole
-    school. A student with no scores recorded this term is left out entirely, never shown as 0%."""
-    classes = conn.execute("SELECT id, name FROM classes WHERE school_id=?", (school_id,)).fetchall()
+    school. A student with no scores recorded this term is left out entirely, never shown as 0%.
+    Only subjects actually assigned to the student's class count (as before). One joined query instead of one per student x subject."""
+    params = [term_id, school_id]
+    scope = ""
     if class_ids is not None:
-        allowed = set(class_ids)
-        classes = [c for c in classes if c["id"] in allowed]
-    rows = []
-    for c in classes:
-        subject_ids = [r["id"] for r in conn.execute(
-            "SELECT s.id FROM subjects s JOIN class_subjects cs ON cs.subject_id=s.id WHERE cs.class_id=?", (c["id"],)
-        ).fetchall()]
-        for st in conn.execute("SELECT * FROM students WHERE class_id=? AND is_active=1", (c["id"],)).fetchall():
-            total = 0.0
-            count = 0
-            for subj_id in subject_ids:
-                sc = conn.execute(
-                    "SELECT ca1,ca2,ca3,exam FROM scores WHERE student_id=? AND subject_id=? AND term_id=?",
-                    (st["id"], subj_id, term_id)
-                ).fetchone()
-                if sc:
-                    total += compute_total(sc["ca1"], sc["ca2"], sc["exam"], sc["ca3"])
-                    count += 1
-            if count == 0:
-                continue
-            rows.append({"student": st, "class_name": c["name"], "average": round(total / count, 1)})
+        if not class_ids:
+            return []
+        scope = f" AND c.id IN ({','.join('?' * len(class_ids))})"
+        params += list(class_ids)
+    acc = {}
+    for r in conn.execute(
+            "SELECT st.id AS sid, st.first_name, st.last_name, st.other_names, st.admission_no, st.class_id, st.gender, c.name AS class_name, "
+            "sc.ca1, sc.ca2, sc.ca3, sc.exam FROM students st JOIN classes c ON c.id=st.class_id "
+            "JOIN class_subjects cs ON cs.class_id=c.id "
+            "JOIN scores sc ON sc.student_id=st.id AND sc.subject_id=cs.subject_id AND sc.term_id=? "
+            "WHERE c.school_id=? AND st.is_active=1" + scope, params).fetchall():
+        e = acc.setdefault(r["sid"], {"row": r, "total": 0.0, "n": 0})
+        e["total"] += compute_total(r["ca1"], r["ca2"], r["exam"], r["ca3"])
+        e["n"] += 1
+    rows = [{"student": e["row"], "class_name": e["row"]["class_name"], "average": round(e["total"] / e["n"], 1)} for e in acc.values() if e["n"]]
     rows.sort(key=lambda r: r["average"], reverse=True)
     return rows[:limit]
+
+
+def staff_statistics(conn, school_id):
+    """ONE definition of "staff" for every dashboard, so the Admin, Principal, Vice Principal, Registrar and Super Admin figures always agree.
+
+    Staff = people who sign in to THIS school as staff (the `users` table: admin, sub-admin, teachers and every other staff role) whose
+    account is active (is_active, not deleted, account status active/blank). Parents and students are separate tables and never counted.
+    Gender comes from the staff profile; people with no gender recorded are reported as `unspecified` rather than being guessed or
+    hidden, so male + female + unspecified == total always holds. Scoped to the one school (tenant isolation)."""
+    male = female = total = 0
+    for r in conn.execute(
+            "SELECT gender FROM users WHERE school_id=? AND COALESCE(is_active,1)=1 AND COALESCE(is_deleted,0)=0 "
+            "AND COALESCE(account_status,'active') IN ('active','') AND role IN ('admin','sub_admin','teacher')", (school_id,)).fetchall():
+        total += 1
+        g = (r["gender"] or "").strip().lower()
+        if g in ("m", "male"):
+            male += 1
+        elif g in ("f", "female"):
+            female += 1
+    pct = lambda n: round(n * 100.0 / total, 1) if total else 0.0
+    return {"total": total, "male": male, "female": female, "unspecified": total - male - female,
+            "male_pct": pct(male), "female_pct": pct(female)}
 
 
 @app.route("/admin/analytics")
@@ -3018,16 +3196,8 @@ def admin_dashboard_overview(conn, school_id, term):
     gs = student_gender_stats(conn, "c.school_id=?", (school_id,)) or {}
     st_total = gs.get("total", 0) or 0
     st_m, st_f = gs.get("boys", 0) or 0, gs.get("girls", 0) or 0
-    # staff (everyone who can sign in as staff) and their gender when recorded on the profile
-    staff_rows = conn.execute("SELECT * FROM users WHERE school_id=? AND COALESCE(is_active,1)=1", (school_id,)).fetchall()
-    sf_total = len(staff_rows)
-    def _g(r):
-        try:
-            return (r["gender"] or "").strip().lower()
-        except (IndexError, KeyError):
-            return ""
-    sf_m = sum(1 for r in staff_rows if _g(r) in ("m", "male"))
-    sf_f = sum(1 for r in staff_rows if _g(r) in ("f", "female"))
+    staff = staff_statistics(conn, school_id)
+    sf_total, sf_m, sf_f = staff["total"], staff["male"], staff["female"]
     classes = conn.execute("SELECT COUNT(*) FROM classes WHERE school_id=?", (school_id,)).fetchone()[0]
     subjects = conn.execute("SELECT COUNT(*) FROM subjects WHERE school_id=?", (school_id,)).fetchone()[0]
     try:
@@ -3070,7 +3240,7 @@ def admin_dashboard_overview(conn, school_id, term):
         trend = [{"label": (term["name"] if term else "Now"), "students": st_total, "staff": sf_total}]
     return {
         "students": {"total": st_total, "male": st_m, "female": st_f, "male_pct": pct(st_m, st_total), "female_pct": pct(st_f, st_total)},
-        "staff": {"total": sf_total, "male": sf_m, "female": sf_f, "male_pct": pct(sf_m, sf_total), "female_pct": pct(sf_f, sf_total)},
+        "staff": staff,
         "classes": classes, "subjects": subjects, "parents": parents,
         "fees": {"expected": expected, "collected": collected, "pct": pct(collected, expected)},
         "compilation": {"compiled": compiled, "total": st_total, "pct": comp_pct},
@@ -3143,7 +3313,8 @@ def admin_dashboard_charts(conn, school_id, term, today):
     """V112: data for the admin dashboard's selectable charts (all school-scoped, real rows only; empty periods are None = a gap in the line).
       attendance[group][range] -> {labels, values, note}   group: students|staff   range: this_week|last_week|last_month|last_year
       enrol[mode]              -> {labels, values}          mode: term|year
-      levels                   -> [{label, count, boys, girls}]  active students per class level."""
+      levels                   -> [{label, count, boys, girls}]  active students per class level.
+      classes                  -> grouped-bar payload (Boys / Girls / Total per class, in school order) for "Enrolment by Class"."""
     att = _attendance_series(conn, school_id, today)
     # ---- enrolment by term / by year ------------------------------------------------------------------------------------------
     st_total = conn.execute("SELECT COUNT(*) FROM students s JOIN classes c ON c.id=s.class_id WHERE c.school_id=? AND s.is_active=1", (school_id,)).fetchone()[0]
@@ -3176,7 +3347,8 @@ def admin_dashboard_charts(conn, school_id, term, today):
     def nat(k):
         return [int(x) if x.isdigit() else x.lower() for x in _re.split(r"(\d+)", k)]
     levels = [{"label": k, **v} for k, v in sorted(lv.items(), key=lambda kv: nat(kv[0]))]
-    return {"attendance": att, "enrol": {"term": {"labels": t_labels, "values": t_vals}, "year": by_year}, "levels": levels}
+    classes = enrolment_chart_payload(enrolment_by_class(conn, school_id))
+    return {"attendance": att, "enrol": {"term": {"labels": t_labels, "values": t_vals}, "year": by_year}, "levels": levels, "classes": classes}
 
 
 def admin_dashboard_extras(conn, school_id, term, ov):
@@ -3464,7 +3636,7 @@ def dashboard():
         tx = teacher_dashboard_extras(conn, school_id, term, _class_ids, assignments, class_gender, class_performance_chart, attendance_trend, session["user_id"])
         _perf = [p for p in class_performance.values() if p]
         tx["pass_fail"] = {k: sum((p.get(k) or 0) for p in _perf) for k in ("passed", "failed", "not_assessed")}
-        # The 7 Quick Access tiles (exactly seven, always, in this order). Every target page still enforces its own permissions.
+        # Quick Access tiles (Score Entry, My Classes, then the rest, in this order). Every target page still enforces its own permissions.
         _ft = list(form_teacher_class_ids(conn, session["user_id"]) or [])
         try:
             import v63_core as _core
@@ -3476,9 +3648,16 @@ def dashboard():
         except Exception:
             _core_today = datetime.date.today().isoformat()
         tx["my_classes"] = teacher_my_classes(conn, school_id, term, assignments)
+        _senior = is_senior_staff(conn)
+        _mine = teacher_assigned_classes(conn, school_id, session["user_id"])
+        staff_stats = staff_statistics(conn, school_id) if shows_staff_stats(conn) else None
+        enrol_rows = enrolment_by_class(conn, school_id, class_ids=_class_ids)
+        enrol_payload = enrolment_chart_payload(enrol_rows)
         tx["tiles"] = [
             {"label": "Score Entry", "icon": "✏️", "badge": tx["scores_pending"] or "",
-             "url": url_for("teaching_workspace")},
+             "url": url_for("score_overview") if _senior else url_for("teaching_workspace")},
+            {"label": "My Classes", "icon": "🏫", "badge": "", "state": (f"{len(_mine)} class{'es' if len(_mine) != 1 else ''}" if _mine else "None assigned"),
+             "url": url_for("my_class")},
             {"label": "Take Class Attendance", "icon": "✅", "badge": "", "state": (("Today — Taken" if conn.execute("SELECT 1 FROM attendance_records WHERE class_id=? AND date=? LIMIT 1", (_ft[0], _core_today)).fetchone() else "Today — Not Taken") if (_ft and term) else ""), "url": url_for("roll_call", class_id=_ft[0]) if _ft else url_for("student_attendance_hub")},
             {"label": "Submit Results for Review", "icon": "📤", "badge": "", "url": url_for("result_workflow")},
             {"label": "Show Results", "icon": "📋", "badge": "", "url": url_for("classes_list")},
@@ -3495,7 +3674,7 @@ def dashboard():
             class_gender=class_gender, class_performance=class_performance, class_trend=class_trend,
             activities=activities, enrolment=enrolment, attendance_trend=attendance_trend,
             top_students=top_students, class_performance_chart=class_performance_chart,
-            gender_stats=gender_stats, student_full_name=student_full_name,
+            gender_stats=gender_stats, student_full_name=student_full_name, staff_stats=staff_stats, enrol_payload=enrol_payload,
         )
 
 
@@ -3581,7 +3760,8 @@ def api_dashboard_analytics():
             "classLabels": [r["class_name"] for r in perf], "classAvg": [r["avg_score"] for r in perf], "classPass": [r["pass_rate"] for r in perf],
             "genderBoys": (gender or {}).get("boys", 0), "genderGirls": (gender or {}).get("girls", 0),
             "attendanceLabels": [r["label"] for r in attendance], "attendanceRate": [r["rate"] for r in attendance],
-            "enrolmentLabels": [r["class_name"] for r in enrolment], "enrolmentCount": [r["count"] for r in enrolment],
+            "enrolmentLabels": [r["class_name"] for r in enrolment], "enrolmentCount": [r["total"] for r in enrolment],
+            "enrolmentBoys": [r["boys"] for r in enrolment], "enrolmentGirls": [r["girls"] for r in enrolment],
         },
         "role_charts": role_chart_specs,
         **render_dashboard_slots(gender, top, scope),
@@ -6747,20 +6927,17 @@ def timetable_export(version_id,fmt):
 @app.route("/my-class")
 @login_required()
 def my_class():
+    """My Class Register. Lists ONLY the classes assigned to the signed-in staff member (Form Teacher of, or assigned subject teacher in),
+    read live so an admin's change shows immediately. One Form class and nothing else goes straight to its register (as before)."""
     conn = get_db()
-    class_ids = form_teacher_class_ids(conn, session["user_id"])
+    mine = teacher_assigned_classes(conn, current_school_id(), session["user_id"])
     conn.close()
-    if not class_ids:
-        flash("You are not currently assigned as a Form Teacher for any class. Please ask your administrator to assign you.", "error")
+    if not mine:
+        flash("You are not currently assigned to any class. Please ask your administrator to assign you.", "error")
         return redirect(url_for("dashboard"))
-    if len(class_ids) == 1:
-        return redirect(url_for("my_class_roster", class_id=class_ids[0]))
-    conn = get_db()
-    classes = conn.execute(
-        f"SELECT * FROM classes WHERE id IN ({','.join('?'*len(class_ids))}) ORDER BY name", class_ids
-    ).fetchall()
-    conn.close()
-    return render_template("my_class_picker.html", classes=classes)
+    if len(mine) == 1 and mine[0]["is_form"] and not mine[0]["subjects"]:
+        return redirect(url_for("my_class_roster", class_id=mine[0]["id"]))
+    return render_template("my_class_picker.html", classes=mine)
 
 
 @app.route("/my-class/attendance")
@@ -7224,8 +7401,11 @@ def score_entry(class_id, subject_id):
         return redirect(url_for("dashboard"))
     level = class_row["level"] if "level" in class_row.keys() else None
     needed = "edit" if request.method == "POST" else "view"
+    # Oversight roles (admin, sub-admin, principal, vice principal, exam officer) may LOOK at any class + subject; nobody but the assigned
+    # subject teacher may write (score_write_denial, below, also guards the POST and every other write path).
+    _oversight = is_senior_staff(conn)
     if not can_access_scope(session.get("user_id"), current_school_id(), needed,
-                            school_level=level, class_id=class_id, subject_id=subject_id):
+                            school_level=level, class_id=class_id, subject_id=subject_id) and not (needed == "view" and _oversight):
         conn.close()
         flash("You do not have permission for this class and subject.", "error")
         return redirect(url_for("dashboard"))
@@ -7237,14 +7417,19 @@ def score_entry(class_id, subject_id):
         conn.close()
         flash("This subject is not assigned to this class.", "error")
         return redirect(url_for("dashboard"))
-    if session["role"] == "teacher" and cs["teacher_id"] != session["user_id"]:
+    if session["role"] == "teacher" and cs["teacher_id"] != session["user_id"] and not (needed == "view" and _oversight):
         conn.close()
         flash("You are not assigned to teach this subject/class.", "error")
         return redirect(url_for("dashboard"))
 
     config = get_grading_config(conn)
+    _write_denied = score_write_denial(conn, class_id, subject_id)
 
     if request.method == "POST":
+        if _write_denied:
+            conn.close()
+            flash(_write_denied, "error")
+            return redirect(url_for("score_entry", class_id=class_id, subject_id=subject_id))
         _lock = v63_core.publication_status(conn, current_school_id(), class_id, term["id"])
         if _lock in v63_core.LOCKED_STATES:
             conn.close()
@@ -7296,12 +7481,27 @@ def score_entry(class_id, subject_id):
         "SELECT grade, remark, min_score, max_score FROM grade_scale WHERE school_id=? ORDER BY min_score DESC", (current_school_id(),)).fetchall()]
     _state = v63_core.publication_status(conn, current_school_id(), class_id, term["id"])
     lock = {"locked": _state in v63_core.LOCKED_STATES, "label": v63_core.STATE_LABELS.get(_state, _state), "published": bool(term["is_published"]) if "is_published" in term.keys() else False}
+    read_only = bool(_write_denied)
+    view_rows, teacher_name = [], None
+    if read_only:
+        # View-only page: totals and grades are computed server-side with the same rules as the result sheets.
+        for st in students:
+            ex = existing.get(st["id"])
+            row = {"adm": st["admission_no"], "name": student_full_name(st), "entered": ex is not None}
+            if ex is not None:
+                tot = compute_total(ex["ca1"], ex["ca2"], ex["exam"], ex["ca3"])
+                row.update(ca1=ex["ca1"], ca2=ex["ca2"], ca3=ex["ca3"], exam=ex["exam"], total=tot)
+                row["grade"], row["remark"] = grade_for(tot, conn, current_school_id())
+            view_rows.append(row)
+        t = conn.execute("SELECT name FROM users WHERE id=? AND school_id=?", (cs["teacher_id"], current_school_id())).fetchone() if cs["teacher_id"] else None
+        teacher_name = t["name"] if t else None
     conn.close()
     return render_template(
         "score_entry.html", students=students, existing=existing, config=config,
         class_row=class_row, subject_row=subject_row, term=term, student_full_name=student_full_name,
         grade_bands=grade_bands, lock=lock, use_ca3=ca3_enabled(config),
-        score_boot=_score_boot(class_row, subject_row, config, students, existing, grade_bands, lock),
+        read_only=read_only, read_only_reason=_write_denied, view_rows=view_rows, teacher_name=teacher_name,
+        score_boot=None if read_only else _score_boot(class_row, subject_row, config, students, existing, grade_bands, lock),
     )
 
 
@@ -7328,8 +7528,10 @@ def api_score_row(class_id, subject_id):
     cs = conn.execute("SELECT * FROM class_subjects WHERE class_id=? AND subject_id=?", (class_id, subject_id)).fetchone()
     if not cs:
         conn.close(); return jsonify({"ok": False, "error": "This subject is not assigned to this class."}), 404
-    if session["role"] == "teacher" and cs["teacher_id"] != session["user_id"]:
-        conn.close(); return jsonify({"ok": False, "error": "You are not assigned to teach this subject/class."}), 403
+    _denied = score_write_denial(conn, class_id, subject_id)
+    if _denied:
+        security_event(conn, "score_write_denied", "denied", f"class={class_id} subject={subject_id}", "score", f"{class_id}/{subject_id}", school_id=current_school_id())
+        conn.commit(); conn.close(); return jsonify({"ok": False, "error": _denied}), 403
     _lock = v63_core.publication_status(conn, current_school_id(), class_id, term["id"])
     if _lock in v63_core.LOCKED_STATES:
         conn.close()
@@ -7432,11 +7634,11 @@ def score_csv_upload(class_id, subject_id):
         flash("You do not have permission for this class and subject.", "error")
         return redirect(url_for("dashboard"))
 
-    cs = conn.execute("SELECT * FROM class_subjects WHERE class_id=? AND subject_id=?", (class_id, subject_id)).fetchone()
-    if session["role"] == "teacher" and (not cs or cs["teacher_id"] != session["user_id"]):
+    _denied = score_write_denial(conn, class_id, subject_id)
+    if _denied:
         conn.close()
-        flash("You are not assigned to teach this subject/class.", "error")
-        return redirect(url_for("dashboard"))
+        flash(_denied, "error")
+        return redirect(url_for("score_entry", class_id=class_id, subject_id=subject_id))
 
     file = request.files.get("csv_file")
     if not file or file.filename == "":
@@ -7528,12 +7730,13 @@ def score_history_view(class_id, subject_id):
         flash("Class or subject not found.", "error")
         return redirect(url_for("dashboard"))
     level = class_row["level"] if "level" in class_row.keys() else None
-    if not can_access_scope(session.get("user_id"), current_school_id(), "view", school_level=level, class_id=class_id, subject_id=subject_id):
+    _oversight = is_senior_staff(conn)     # oversight roles may read the change history of any class + subject (read-only page)
+    if not _oversight and not can_access_scope(session.get("user_id"), current_school_id(), "view", school_level=level, class_id=class_id, subject_id=subject_id):
         conn.close()
         flash("You do not have permission for this class and subject.", "error")
         return redirect(url_for("dashboard"))
     cs = conn.execute("SELECT * FROM class_subjects WHERE class_id=? AND subject_id=?", (class_id, subject_id)).fetchone()
-    if session["role"] == "teacher" and (not cs or cs["teacher_id"] != session["user_id"]):
+    if not _oversight and session["role"] == "teacher" and (not cs or cs["teacher_id"] != session["user_id"]):
         conn.close()
         flash("You are not assigned to teach this subject/class.", "error")
         return redirect(url_for("dashboard"))
@@ -7555,6 +7758,55 @@ def score_history_view(class_id, subject_id):
         "score_history.html", class_row=class_row, subject_row=subject_row, history=history,
         student_full_name=student_full_name, term=term_row, all_terms=terms,
     )
+
+
+@app.route("/scores/overview")
+@login_required()
+def score_overview():
+    """Score Entry for oversight roles (Admin, Sub-Admin, Principal, Vice Principal, Exam Officer): every class x subject for the active term,
+    who teaches it, how many scores are in, the average and the result status, each opening the VIEW-ONLY score page. A row offers "Enter
+    scores" only where the viewer is the assigned subject teacher (score_write_denial); everything else is read-only. Scoped to this school."""
+    conn = get_db()
+    if not is_senior_staff(conn):
+        conn.close()
+        return redirect(url_for("teaching_workspace"))
+    school_id, term = current_school_id(), current_term(conn)
+    if not term:
+        conn.close()
+        flash("No active term set, so there are no scores to show yet.", "error")
+        return redirect(url_for("dashboard"))
+    f_class, f_subject = request.args.get("class_id", type=int), request.args.get("subject_id", type=int)
+    f_status = request.args.get("status", "")
+    pairs = conn.execute(
+        "SELECT cs.class_id, cs.subject_id, cs.teacher_id, c.name AS class_name, sub.name AS subject_name, u.name AS teacher_name "
+        "FROM class_subjects cs JOIN classes c ON c.id=cs.class_id JOIN subjects sub ON sub.id=cs.subject_id "
+        "LEFT JOIN users u ON u.id=cs.teacher_id AND u.school_id=c.school_id WHERE c.school_id=? AND sub.school_id=?", (school_id, school_id)).fetchall()
+    roster = {r["class_id"]: r["n"] for r in conn.execute(
+        "SELECT s.class_id, COUNT(*) n FROM students s JOIN classes c ON c.id=s.class_id WHERE c.school_id=? AND s.is_active=1 GROUP BY s.class_id", (school_id,)).fetchall()}
+    agg = {}
+    for r in conn.execute(
+            "SELECT s.class_id, sc.subject_id, sc.ca1, sc.ca2, sc.ca3, sc.exam FROM scores sc JOIN students s ON s.id=sc.student_id AND s.is_active=1 "
+            "JOIN classes c ON c.id=s.class_id WHERE sc.term_id=? AND c.school_id=?", (term["id"], school_id)).fetchall():
+        a = agg.setdefault((r["class_id"], r["subject_id"]), [0, 0.0])
+        a[0] += 1
+        a[1] += float(compute_total(r["ca1"], r["ca2"], r["exam"], r["ca3"]) or 0)
+    uid, rows = session.get("user_id"), []
+    states = {}
+    for p in sorted(pairs, key=lambda r: (class_sort_key(r["class_name"]), r["subject_name"].lower())):
+        n, (done, tot) = roster.get(p["class_id"], 0), agg.get((p["class_id"], p["subject_id"]), [0, 0.0])
+        status = "none" if not done else ("complete" if n and done >= n else "partial")
+        if f_class and p["class_id"] != f_class or f_subject and p["subject_id"] != f_subject or f_status and f_status != status:
+            continue
+        if p["class_id"] not in states:
+            states[p["class_id"]] = v63_core.STATE_LABELS.get(v63_core.publication_status(conn, school_id, p["class_id"], term["id"]), "")
+        rows.append({**dict(p), "students": n, "done": done, "pct": round(min(done, n) * 100 / n) if n else 0,
+                     "avg": round(tot / done, 1) if done else None, "status": status, "state": states[p["class_id"]],
+                     "can_edit": p["teacher_id"] == uid})
+    classes = sort_classes(conn.execute("SELECT id, name FROM classes WHERE school_id=?", (school_id,)).fetchall())
+    subjects = conn.execute("SELECT id, name FROM subjects WHERE school_id=? ORDER BY name", (school_id,)).fetchall()
+    conn.close()
+    return render_template("score_overview.html", rows=rows, term=term, classes=classes, subjects=subjects,
+                           f_class=f_class, f_subject=f_subject, f_status=f_status)
 
 
 # ---------- broadsheet ----------
@@ -10400,6 +10652,12 @@ def platform_dashboard():
                           + conn.execute("SELECT COUNT(*) c FROM schools WHERE COALESCE(readiness_status,'pending')<>'ready'").fetchone()["c"]),
         "notifications": conn.execute("SELECT COUNT(*) c FROM platform_notifications").fetchone()["c"],
     }
+    stats["staff"] = {"total": 0, "male": 0, "female": 0}
+    for r in conn.execute("SELECT gender FROM users WHERE COALESCE(is_active,1)=1 AND COALESCE(is_deleted,0)=0 AND COALESCE(account_status,'active') IN ('active','') AND role IN ('admin','sub_admin','teacher')").fetchall():
+        stats["staff"]["total"] += 1
+        g = (r["gender"] or "").strip().lower()
+        if g in ("m", "male"): stats["staff"]["male"] += 1
+        elif g in ("f", "female"): stats["staff"]["female"] += 1
     recent_audit = conn.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT 10").fetchall()
     _platform_specs = role_charts.platform_specs(conn)
     conn.close()
@@ -12604,6 +12862,7 @@ _v61_helpers = dict(
     student_class_for_term=student_class_for_term, require_class_result_access=require_class_result_access,
     parent_child=parent_child, parent_login_required=parent_login_required, current_term=current_term,
     result_class_published=result_class_published,
+    staff_statistics=staff_statistics, enrolment_by_class=enrolment_by_class, enrolment_chart_payload=enrolment_chart_payload, sort_classes=sort_classes,
 )
 register_v61_routes(app, _v61_helpers)
 _AUTO_ADVANCE_IMPL = _v61_helpers["auto_advance_after_publish"]
@@ -12631,6 +12890,7 @@ register_v63(app, dict(
     active_role_assignments=active_role_assignments, security_event=security_event, get_grading_config=get_grading_config,
     score_range_errors=score_range_errors, compute_total=compute_total, grade_for=grade_for, all_terms_for_school=all_terms_for_school,
     result_sheet_settings=result_sheet_settings, AUTO_ADVANCE=AUTO_ADVANCE, assignable_roles=assignable_roles, plan_limit_check=plan_limit_check, upsert_enrollment=upsert_enrollment,
+    staff_statistics=staff_statistics,
 ))
 
 from v64_spec import register_v64

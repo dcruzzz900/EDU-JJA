@@ -832,7 +832,7 @@ def register_v61_routes(app, h):
                 class_id = None
             if subject_id and not conn.execute("SELECT 1 FROM subjects WHERE id=? AND school_id=?", (subject_id, school)).fetchone():
                 subject_id = None
-            classes = conn.execute("SELECT * FROM classes WHERE school_id=? ORDER BY level, name, arm", (school,)).fetchall()
+            classes = h["sort_classes"](conn.execute("SELECT * FROM classes WHERE school_id=?", (school,)).fetchall())
             subjects = conn.execute("SELECT * FROM subjects WHERE school_id=? ORDER BY name", (school,)).fetchall()
             terms = all_terms_for_school(conn)
             cf = " AND c.id=:cid" if class_id else ""
@@ -846,7 +846,7 @@ def register_v61_routes(app, h):
                 return conn.execute(sql, P).fetchone()[0]
 
             n_students = one("SELECT COUNT(*) FROM students st JOIN classes c ON c.id=st.class_id WHERE c.school_id=:sid AND st.is_active=1" + cf)
-            n_staff = one("SELECT COUNT(*) FROM users WHERE school_id=:sid AND role IN ('teacher','sub_admin') AND COALESCE(is_active,1)=1")
+            n_staff = h["staff_statistics"](conn, school)["total"]      # the same definition every dashboard uses
             n_classes = one("SELECT COUNT(*) FROM classes c WHERE c.school_id=:sid" + cf)
             gender = q("SELECT COALESCE(NULLIF(st.gender,''),'Not set') g, COUNT(*) n FROM students st JOIN classes c ON c.id=st.class_id "
                        "WHERE c.school_id=:sid AND st.is_active=1" + cf + " GROUP BY 1")
@@ -854,11 +854,13 @@ def register_v61_routes(app, h):
             _gm = {r["g"]: r["n"] for r in gender}
             gender_stats = {"boys": _gm.get("M", 0), "girls": _gm.get("F", 0), "total": sum(_gm.values()),
                             "unspecified": sum(n for k, n in _gm.items() if k not in ("M", "F"))}
-            enrol = q("SELECT c.name, COUNT(st.id) n FROM classes c LEFT JOIN students st ON st.class_id=c.id AND st.is_active=1 WHERE c.school_id=:sid" + cf + " GROUP BY c.id ORDER BY c.level, c.name, c.arm")
+            enrol_rows = h["enrolment_by_class"](conn, school, class_ids=[class_id] if class_id else None)
+            enrol_payload = h["enrolment_chart_payload"](enrol_rows)
             subj_perf = q(f"SELECT sub.name, AVG({TOTAL}) a FROM scores sc JOIN students st ON st.id=sc.student_id JOIN classes c ON c.id=st.class_id JOIN subjects sub ON sub.id=sc.subject_id "
                           f"WHERE sc.term_id=:tid AND c.school_id=:sid AND sub.school_id=:sid{cf}{sf} GROUP BY sub.id ORDER BY sub.name")
             class_perf = q(f"SELECT c.name, AVG({TOTAL}) a FROM scores sc JOIN students st ON st.id=sc.student_id JOIN classes c ON c.id=st.class_id "
-                           f"WHERE sc.term_id=:tid AND c.school_id=:sid{cf}{sf} GROUP BY c.id ORDER BY c.level, c.name, c.arm")
+                           f"WHERE sc.term_id=:tid AND c.school_id=:sid{cf}{sf} GROUP BY c.id")
+            class_perf = h["sort_classes"](class_perf)
             scale = conn.execute("SELECT grade, min_score, max_score FROM grade_scale WHERE school_id=? ORDER BY min_score DESC", (school,)).fetchall()
             totals = [r[0] for r in q(f"SELECT {TOTAL} t FROM scores sc JOIN students st ON st.id=sc.student_id JOIN classes c ON c.id=st.class_id WHERE sc.term_id=:tid AND c.school_id=:sid{cf}{sf}")]
             grade_counts = {g["grade"]: 0 for g in scale}
@@ -874,7 +876,7 @@ def register_v61_routes(app, h):
             avg_all = round(sum(totals) / len(totals), 1) if totals else None
             ordered_terms = sorted(terms, key=lambda t_: t_["id"])
             avgs = term_avg_rows(conn, [t_["id"] for t_ in ordered_terms])
-            trend = [(f"{t_['session_name']} {t_['name']}"[-18:], avgs[t_["id"]]) for t_ in ordered_terms if avgs[t_["id"]] is not None][-8:]
+            trend = [(f"{t_['session_name']} {t_['name']}", avgs[t_["id"]]) for t_ in ordered_terms if avgs[t_["id"]] is not None][-8:]
             delta = None
             if term and len(trend) >= 2:
                 idx = [t_["id"] for t_ in ordered_terms if avgs[t_["id"]] is not None]
@@ -902,7 +904,7 @@ def register_v61_routes(app, h):
             top_classes = sorted(((r["name"], r["a"]) for r in class_perf if r["a"] is not None), key=lambda x: -x[1])
             charts = {
                 "gender": ch.donut_chart([(gmap.get(r["g"], r["g"]), r["n"]) for r in gender], "Gender distribution", "students"),
-                "enrol": ch.bar_chart([(r["name"], r["n"]) for r in enrol], "Class enrollment"),
+                "enrol": None,
                 "subject": ch.bar_chart([(r["name"], r["a"]) for r in subj_perf if r["a"] is not None], "Subject performance", max_value=100, horizontal=True),
                 "class": ch.bar_chart([(r["name"], r["a"]) for r in class_perf if r["a"] is not None], "Class performance comparison", max_value=100),
                 "grades": ch.bar_chart(list(grade_counts.items()), "Grade distribution"),
@@ -918,6 +920,6 @@ def register_v61_routes(app, h):
                     ("Attendance", f"{att_rate}%" if att_rate is not None else "—", None)]
             return render_template("reports_analytics.html", term=term, terms=terms, classes=classes, subjects=subjects, class_id=class_id, subject_id=subject_id,
                                    charts=charts, gender_stats=gender_stats, kpis=kpis, top_classes=top_classes, grade_counts=grade_counts, class_perf=class_perf, subj_perf=subj_perf,
-                                   completion=completion, has_scores=bool(totals))
+                                   completion=completion, has_scores=bool(totals), enrol_payload=enrol_payload)
         finally:
             conn.close()
