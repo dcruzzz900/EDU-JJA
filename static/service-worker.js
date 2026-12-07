@@ -37,7 +37,7 @@ const SYNC_TAG = 'sh-sync';
 const SHELL = [
   '/offline', '/manifest.json',
   '/static/icons/icon-192.png?v=3', '/static/icons/icon-512.png?v=3',
-  '/static/css/modern.css', '/static/css/modern-compat.css', '/static/css/v115-layout.css', '/static/css/theme.css', '/static/css/responsive-ui.css', '/static/css/offline.css',
+  '/static/css/modern.css', '/static/css/modern-compat.css', '/static/css/v115-layout.css', '/static/css/charts.css', '/static/css/theme.css', '/static/css/responsive-ui.css', '/static/css/offline.css',
   '/static/js/offline/offline-core.js', '/static/js/offline/offline-ui.js', '/static/js/offline/offline-login.js', '/static/js/offline/unified-login.js',
   '/static/js/shell-ui.js', '/static/js/modern-shell.js', '/static/js/theme-toggle.js', '/static/js/top-search.js',
   '/static/js/floating-settings.js', '/static/js/student-more.js', '/static/js/password-toggle.js', '/static/js/table-filter.js',
@@ -330,7 +330,10 @@ async function prepare(seed, fp) {
   async function worker() {
     for (let job; !sig.aborted && (job = todo.shift());) {
       try {
-        const res = await fetchT(job.u, 20000, { credentials: 'same-origin', signal: sig });
+        /* X-SH-Prepare: this is the silent offline download, not the person using the app. The server never lets such a request change the browser's
+           session cookie, so the crawl cannot queue "You don't have access to ..." messages for pages the person never opened, and cannot overwrite
+           the cookie (and with it the security token of the form they are filling in) with an older copy. */
+        const res = await fetchT(job.u, 20000, { credentials: 'same-origin', signal: sig, headers: { 'X-SH-Prepare': '1' } });
         if (res.ok && !res.redirected && res.headers.get('X-SH-User') === fp) {
           await putPage(fp, key, job.u, res.clone()); cached++;
           const html = await res.text();
