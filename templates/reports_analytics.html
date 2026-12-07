@@ -10,7 +10,7 @@
 {% if not has_scores %}<div class="card"><p class="muted">No scores have been entered for this term yet, so the performance charts are empty. Enrollment and attendance charts still show live data.</p></div>{% endif %}
 <div class="chart-grid">
 <div data-slot="gender">{{ gender_panel(gender_stats, 'Students') }}</div>
-<div class="chart-card"><h3>Class enrollment</h3>{{ charts.enrol }}</div>
+<div class="chart-card" style="grid-column:1/-1"><h3>Class enrollment — boys, girls and total</h3><div class="chart-wrap" data-sh-grouped='{{ enrol_payload|tojson }}'></div></div>
 <div class="chart-card"><h3>Subject performance (average)</h3>{{ charts.subject }}</div>
 <div class="chart-card"><h3>Class performance comparison</h3>{{ charts.class }}</div>
 <div class="chart-card"><h3>Grade distribution</h3>{{ charts.grades }}</div>
@@ -22,3 +22,4 @@
 <div class="chart-card"><h3>Published vs unpublished terms</h3>{{ charts.published }}</div></div>
 {% if class_perf %}<div class="card" style="margin-top:12px;overflow:auto"><h3>Class performance table</h3><div class="table-responsive"><table class="table table-hover align-middle"><thead><tr><th>Class</th><th>Average score</th></tr></thead><tbody>{% for r in class_perf %}<tr><td>{{ r.name }}</td><td>{{ '%.1f'|format(r.a) if r.a is not none else '—' }}</td></tr>{% endfor %}</tbody></table></div></div>{% endif %}
 {% endblock %}
+{% block extra_scripts %}<script src="{{ url_for('static', filename='js/sh-charts.js') }}"></script>{% endblock %}

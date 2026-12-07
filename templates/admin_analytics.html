@@ -12,8 +12,8 @@
 <div class="card chart-card" style="margin-top:18px"><h3><span class="card-icon">{{ dicon('calendar-check') }}</span>Attendance Trend (Last Week)</h3><p class="muted">School-wide daily attendance rate.</p>
 {% if attendance_trend %}<div class="chart-wrap chart-wrap-sm"><canvas id="chartAttendance" role="img" aria-label="Attendance trend, last week"></canvas></div>{% else %}<p class="muted" style="margin-top:14px">No attendance recorded yet.</p>{% endif %}</div>
 
-<div class="card chart-card" style="margin-top:18px"><h3><span class="card-icon">{{ dicon('building') }}</span>Enrolment by Class Level</h3><p class="muted">Active students per class.</p>
-{% if enrolment %}<div class="chart-scroll"><div class="chart-wrap"><canvas id="chartEnrolment" role="img" aria-label="Enrolment by class level"></canvas></div></div>{% else %}<p class="muted" style="margin-top:14px">No classes yet.</p>{% endif %}</div>
+<div class="card chart-card" style="margin-top:18px"><h3><span class="card-icon">{{ dicon('building') }}</span>Enrolment by Class</h3><p class="muted">Boys, girls and total for every class, in school order.</p>
+{% if enrolment %}<div class="chart-scroll"><div class="chart-wrap"><canvas id="chartEnrolment" role="img" aria-label="Enrolment by class: boys, girls and total"></canvas></div></div>{% else %}<p class="muted" style="margin-top:14px">No classes yet.</p>{% endif %}</div>
 
 <div class="card ai-dashboard-banner"><div><span class="eyebrow">✦ AI POWERED</span><h3>Your school intelligence center</h3><p>Analyse performance, draft comments, detect trends and ask natural-language questions about your school's academic data.</p></div><a class="btn btn-primary" href="{{ url_for('ai_command_center') }}">Open AI Assistant →</a></div>
 <div class="card" style="margin-top:18px"><div class="section-title"><div><h3 class="icon-title"><span class="card-icon">{{ dicon('trend-up') }}</span>School Result Performance Trend</h3><p class="muted">{% if term %}Average score by term, {{ term.session_name }}.{% else %}Set an active academic term to see this.{% endif %}</p></div><a class="btn btn-primary btn-sm" href="{{ url_for('ai_alerts') }}">View AI Alerts →</a></div>
@@ -38,6 +38,7 @@
 {% block extra_scripts %}<script src="{{ url_for('static', filename='js/role-charts.js') }}"></script>{% include "partials/react_cdn.html" %}
 {% if class_performance_chart or (gender_stats and (gender_stats.boys or gender_stats.girls)) or attendance_trend or enrolment %}
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+<script src="{{ url_for('static', filename='js/chart-kit.js') }}"></script>
 <script src="{{ url_for('static', filename='js/dashboard-charts.js') }}"></script>
 <script>
 (function(){
@@ -49,12 +50,14 @@
   var ATT_LABELS = {{ (attendance_trend|map(attribute='label')|list)|tojson }};
   var ATT_RATE = {{ (attendance_trend|map(attribute='rate')|list)|tojson }};
   var ENR_LABELS = {{ (enrolment|map(attribute='class_name')|list)|tojson }};
-  var ENR_COUNT = {{ (enrolment|map(attribute='count')|list)|tojson }};
+  var ENR_COUNT = {{ (enrolment|map(attribute='total')|list)|tojson }};
+  var ENR_BOYS = {{ (enrolment|map(attribute='boys')|list)|tojson }};
+  var ENR_GIRLS = {{ (enrolment|map(attribute='girls')|list)|tojson }};
   window.schoolHubDashboardCharts && window.schoolHubDashboardCharts({
     classLabels: CLASS_LABELS, classAvg: CLASS_AVG, classPass: CLASS_PASS,
     genderBoys: GENDER_BOYS, genderGirls: GENDER_GIRLS,
     attendanceLabels: ATT_LABELS, attendanceRate: ATT_RATE,
-    enrolmentLabels: ENR_LABELS, enrolmentCount: ENR_COUNT,
+    enrolmentLabels: ENR_LABELS, enrolmentCount: ENR_COUNT, enrolmentBoys: ENR_BOYS, enrolmentGirls: ENR_GIRLS,
   });
 })();
 </script>

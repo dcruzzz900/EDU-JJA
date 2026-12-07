@@ -4,6 +4,7 @@
 {{ v106_banner('registrar') }}
 <div class="page-header"><div><h2><span class="ni">✎</span> Registrar &amp; Admissions</h2><p>Admit students, change their status and review recent changes.</p></div></div>
 <section class="ad-panels ad-panels-1" style="grid-template-columns:1fr">{{ ann_panel() }}</section>
+<div class="card" id="staff-stats"><h3>Total Staff</h3><b style="font-size:1.4rem">{{ '{:,}'.format(staff_stats.total) }}</b> active staff · <b>{{ '{:,}'.format(staff_stats.male) }}</b> male · <b>{{ '{:,}'.format(staff_stats.female) }}</b> female{% if staff_stats.unspecified %} · <span class="muted">{{ staff_stats.unspecified }} with no gender recorded</span>{% endif %}</div>
 <div class="card"><h3>Students by status</h3>
 {% for c in counts %}<span style="margin-right:.6rem">{{ c.status|status_badge }} <b>{{ c.c }}</b></span>{% else %}<span class="muted">No students yet.</span>{% endfor %}</div>
 <div class="card"><h3>Register a new student</h3>
@@ -30,4 +31,4 @@
 <h2 class="h4" style="margin-top:22px">Admissions &amp; enrolment analytics</h2>
 {{ render_role_charts(role_charts) }}
 {% endblock %}
-{% block extra_scripts %}<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script><script src="{{ url_for('static', filename='js/role-charts.js') }}"></script>{% endblock %}
+{% block extra_scripts %}<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script><script src="{{ url_for('static', filename='js/chart-kit.js') }}"></script><script src="{{ url_for('static', filename='js/role-charts.js') }}"></script>{% endblock %}

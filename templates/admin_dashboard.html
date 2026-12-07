@@ -20,11 +20,12 @@
       <a class="ad-kpi-link" href="{{ url_for('admin_students') }}">View Students →</a>
     </article>
     <article class="ad-kpi k-green">
-      <div class="ad-kpi-top"><span class="ad-kpi-ico">🧑‍🏫</span><div><span>Staff</span><b>{{ '{:,}'.format(sf.total) }}</b></div></div>
+      <div class="ad-kpi-top"><span class="ad-kpi-ico">🧑‍🏫</span><div><span>Total Staff</span><b>{{ '{:,}'.format(sf.total) }}</b></div></div>
       <div class="ad-kpi-gender">
-        <div><b>{{ sf.male }}</b><small>Male ({{ sf.male_pct }}%)</small></div>
-        <div><b>{{ sf.female }}</b><small>Female ({{ sf.female_pct }}%)</small></div>
+        <div><b>{{ '{:,}'.format(sf.male) }}</b><small>Male ({{ sf.male_pct }}%)</small></div>
+        <div><b>{{ '{:,}'.format(sf.female) }}</b><small>Female ({{ sf.female_pct }}%)</small></div>
       </div>
+      {% if sf.unspecified %}<div class="ad-kpi-gender" style="grid-template-columns:1fr;padding-top:0"><div><small>{{ sf.unspecified }} active staff with no gender recorded</small></div></div>{% endif %}
       <a class="ad-kpi-link" href="{{ url_for('admin_teachers') }}">View Staff →</a>
     </article>
     <article class="ad-kpi k-purple">
@@ -95,11 +96,15 @@
     </article>
   </section>
 
-  <section class="ad-panels">
-    <article class="ad-panel" id="level-enrol">
-      <header><h2><span class="ni">🏫</span> Enrolment by Class Level</h2><a href="{{ url_for('admin_classes') }}">Classes →</a></header>
-      <div class="chart-wrap" id="levelChart"><p class="shc-empty">Loading chart…</p></div>
+  <!-- Enrolment by Class: Boys / Girls / Total side by side for every class, in school order (SS1 Science 1 ... SS3 Commercial) -->
+  <section class="ad-panels ad-panels-one">
+    <article class="ad-panel" id="class-enrol">
+      <header><h2><span class="ni">🏫</span> Enrolment by Class</h2><a href="{{ url_for('admin_classes') }}">Classes →</a></header>
+      <div class="chart-wrap" id="classEnrolChart"><p class="shc-empty">Loading chart…</p></div>
     </article>
+  </section>
+
+  <section class="ad-panels">
     <article class="ad-panel">
       <header><h2><span class="ni">◫</span> Grade Distribution</h2><a href="{{ url_for('admin_analytics') }}">Details →</a></header>
       <div class="grade-dist">
@@ -157,7 +162,7 @@
       <header><h2><span class="ni">⚡</span> Quick Access</h2><button type="button" class="qa-toggle-btn" id="qaToggle" aria-controls="adQuick" aria-expanded="false" data-all="View All ({{ 18 }})" data-less="View Less">View All (18)</button></header>
       <div class="ad-quick" id="adQuick" data-qa-count="{{ 18 }}">
         <a href="{{ url_for('admin_students') }}"><span class="q-ico">👨‍🎓</span>Students</a>
-        <a href="{{ url_for('classes_list') }}"><span class="q-ico">✏️</span>Score Entry</a>
+        <a href="{{ url_for('score_overview') }}"><span class="q-ico">✏️</span>Score Entry</a>
         <a href="{{ url_for('classes_list') }}"><span class="q-ico">📋</span>Broadsheet</a>
         <a href="{{ url_for('staff_attendance') }}"><span class="q-ico">✅</span>Attendance</a>
         <a href="{{ url_for('timetable_hub') }}"><span class="q-ico">🗓️</span>Timetable</a>
