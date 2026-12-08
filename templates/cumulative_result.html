@@ -1,4 +1,4 @@
-{% extends "base.html" %}
+{% extends "base.html" %}{% set result_print_blocked = not result_downloads_allowed() %}
 {% block title %}Annual / Cumulative Result{% endblock %}
 {% block content %}
 <link rel="stylesheet" href="{{ url_for('static', filename='css/result-sheet.css') }}">
@@ -17,8 +17,10 @@
             {% endfor %}
         </select>
     </form>
+    {% if result_downloads_allowed() %}
     <a class="btn btn-primary" href="{{ url_for('cumulative_result_pdf', student_id=student.id, session_id=academic_session.id, term_id=selected_term.id if selected_term else none) }}">⬇ Download PDF</a>
     <a class="btn btn-gold" href="{{ print_url }}&auto=1" target="_blank" rel="noopener">🖨 Print</a>
+    {% endif %}
     <a class="btn btn-primary" href="{{ url_for('result', student_id=student.id) }}">&larr; Back to Term Result</a>
 </div>
 

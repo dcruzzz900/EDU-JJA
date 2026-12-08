@@ -3,11 +3,12 @@
 {% block content %}
 <h1>Result workflow permissions</h1>
 <p class="muted">Publication is never granted by a job title. Tick exactly who may submit, review, approve, publish and reopen results. Changes apply immediately and are audited.</p>
+<p class="muted"><b>Download / print results:</b> the School Admin, Principal and Vice Principal always can. Tick it only for other key office holders (for example the Exam Officer or a Sub-Admin). Teachers cannot download or print results, broadsheets or result reports, and this box is locked for them.</p>
 <form method="POST"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
 <div class="card" style="overflow-x:auto"><table class="table table-hover align-middle">
 <tr><th>Staff</th>{% for key, label in perms.items() %}<th>{{ label }}</th>{% endfor %}</tr>
 {% for u in staff %}<tr><td><strong>{{ u.name }}</strong><br><small>{{ u.rbac_role or u.role }}</small></td>
-{% for key in perms %}<td style="text-align:center"><input type="checkbox" name="p_{{ u.id }}_{{ key }}" {% if grants.get((u.id, key)) %}checked{% endif %} class="form-check-input"></td>{% endfor %}</tr>{% endfor %}
+{% for key in perms %}<td style="text-align:center">{% if key in download_keys and locks.get(u.id) == 'always' %}<span class="badge badge-green" title="Always allowed">Always</span>{% elif key in download_keys and locks.get(u.id) == 'never' %}<span class="muted" title="Teachers cannot download results">&mdash;</span>{% else %}<input type="checkbox" name="p_{{ u.id }}_{{ key }}" {% if grants.get((u.id, key)) %}checked{% endif %} class="form-check-input">{% endif %}</td>{% endfor %}</tr>{% endfor %}
 </table></div>
 <button class="btn btn-primary" type="submit">Save permissions</button></form>
 {% endblock %}

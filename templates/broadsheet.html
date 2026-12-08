@@ -1,4 +1,4 @@
-{% extends "base.html" %}
+{% extends "base.html" %}{% set result_print_blocked = not result_downloads_allowed() %}
 {% block title %}Broadsheet{% endblock %}
 {% block content %}
 <div class="report-header">
@@ -17,8 +17,8 @@
             {% endfor %}
         </select>
     </form>
-    {% if not pub_state or pub_state.published %}<a class="btn btn-primary" href="{{ url_for('broadsheet_pdf', class_id=class_row.id, term_id=term.id) }}">⬇ Download PDF</a> <a class="btn" href="{{ url_for('broadsheet_pdf', class_id=class_row.id, term_id=term.id, background=1) }}" title="Prepare the PDF in the background and download it when ready">Prepare in background</a>
-    <a class="btn btn-gold" href="{{ url_for('broadsheet_print', class_id=class_row.id, term_id=term.id, auto=1) }}" target="_blank" rel="noopener">🖨 Print Broadsheet</a>{% else %}<span class="badge">{{ pub_state.label }} — preview only</span>{% endif %}
+    {% if (not pub_state or pub_state.published) and result_downloads_allowed() %}<a class="btn btn-primary" href="{{ url_for('broadsheet_pdf', class_id=class_row.id, term_id=term.id) }}">⬇ Download PDF</a> <a class="btn" href="{{ url_for('broadsheet_pdf', class_id=class_row.id, term_id=term.id, background=1) }}" title="Prepare the PDF in the background and download it when ready">Prepare in background</a>
+    <a class="btn btn-gold" href="{{ url_for('broadsheet_print', class_id=class_row.id, term_id=term.id, auto=1) }}" target="_blank" rel="noopener">🖨 Print Broadsheet</a>{% elif pub_state and not pub_state.published %}<span class="badge">{{ pub_state.label }} — preview only</span>{% endif %}
     {% if cumulative_enabled %}
     <a class="btn btn-primary" href="{{ url_for('cumulative_broadsheet', class_id=class_row.id, session_id=term.session_id, term_id=term.id) }}">📊 Annual / Cumulative Broadsheet</a>
     {% endif %}

@@ -8,6 +8,7 @@
   <!-- Welcome banner -->
 {% set _p = (session.get('name') or '').split() %}{% set _nm %}{% if _p and _p|length > 1 and _p[0].rstrip('.')|lower in ['mr','mrs','ms','miss','dr','prof','engr','chief','sir','madam','pastor','rev'] %}{{ _p[0] }} {{ _p[-1] }}{% else %}{{ _p[0] if _p else 'Administrator' }}{% endif %}{% endset %}
   {{ v106_banner('admin', _nm|trim, 'Here is an overview of your school system.') }}
+{% include "partials/online_users.html" %}
 
   <!-- KPI cards -->
   <section class="ad-kpis">

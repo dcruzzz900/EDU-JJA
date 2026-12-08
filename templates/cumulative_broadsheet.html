@@ -1,4 +1,4 @@
-{% extends "base.html" %}
+{% extends "base.html" %}{% set result_print_blocked = not result_downloads_allowed() %}
 {% block title %}Cumulative Broadsheet{% endblock %}
 {% block content %}
 <div class="report-header" style="border-bottom:3px solid {{ rs.accent if rs else '#1f3a5f' }};">
@@ -27,7 +27,7 @@
         </select>
     </form>
     <a class="btn btn-primary" href="{{ url_for('broadsheet', class_id=class_row.id) }}">&larr; Back to Term Broadsheet</a>
-    <button class="btn btn-gold" onclick="window.print()">🖨 Print</button>
+    {% if result_downloads_allowed() %}<button class="btn btn-gold" onclick="window.print()">🖨 Print</button>{% endif %}
 </div>
 
 <details class="hlp"><summary class="hlp-t">How this is calculated</summary>

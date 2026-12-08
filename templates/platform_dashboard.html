@@ -2,6 +2,7 @@
 {% block title %}Platform Dashboard{% endblock %}
 {% block content %}
 {{ v106_banner('platform') }}
+{% include "partials/online_users.html" %}
 {{ render_role_charts(role_charts) }}
 <div class="dashboard-header"><div><h2 class="h4">Super Admin Dashboard</h2><p class="badge">Platform-wide management · schools remain isolated</p></div></div>
 <section class="ad-panels ad-panels-1" style="grid-template-columns:1fr;margin-bottom:16px">{{ ann_panel(url_for('platform_announcements')) }}</section>
