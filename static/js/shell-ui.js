@@ -1,9 +1,13 @@
 (function(){
-  /* Time-based greeting in the user's local time (night counts as evening). */
+  /* Time-based greeting in the person's OWN (device-local) time. Buckets match greeting.py: morning 05-11, afternoon 12-17, night 18-04.
+     Works offline (no network). Refreshes every minute so a page left open across noon / evening changes by itself. */
+  function greetingFor(h){return h>=5&&h<12?'Good morning':(h>=12&&h<18?'Good afternoon':'Good night');}
+  window.shGreetingFor=greetingFor;
   function greet(){
-    var h=new Date().getHours(),g=h<12?'Good morning':(h<17?'Good afternoon':'Good evening');
-    document.querySelectorAll('[data-greeting]').forEach(function(el){el.textContent=g;});
+    var g=greetingFor(new Date().getHours());
+    document.querySelectorAll('[data-greeting]').forEach(function(el){if(el.textContent!==g)el.textContent=g;});
   }
+  setInterval(greet,60000);document.addEventListener('visibilitychange',function(){if(!document.hidden)greet();});
   /* Super Admin menu: collapse / expand on every screen size, remembered for the session. */
   function menu(){
     var top=document.querySelector('.platform-top'),btn=document.querySelector('.platform-nav-toggle'),nav=document.getElementById('platformNav');
