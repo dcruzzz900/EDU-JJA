@@ -467,12 +467,27 @@ def register_v63(app, h):
         school_id = sid()
         seed_admin_permissions(conn, school_id)
         staff = conn.execute("SELECT id,name,username,role,rbac_role FROM users WHERE school_id=? AND COALESCE(is_active,1)=1 ORDER BY name", (school_id,)).fetchall()
+        all_perms = {**core.PERMISSIONS, **core.DOWNLOAD_PERMISSIONS}
+
+        def download_locked(u):
+            """V154: School Admin / Principal / Vice Principal always may download (nothing to tick); plain teachers never may (cannot be ticked)."""
+            if u["role"] == "admin":
+                return "always"
+            held, position = h["user_roles_and_position"](conn, u["id"], school_id)
+            if position in h["DOWNLOAD_LEADERSHIP_POSITIONS"] or (held & h["DOWNLOAD_LEADERSHIP_ROLES"]):
+                return "always"
+            if u["role"] == "teacher" and position not in h["FULL_ACCESS_POSITIONS"] and held <= h["TEACHING_ONLY_ROLES"]:
+                return "never"
+            return ""
+        locks = {u["id"]: download_locked(u) for u in staff}
         if request.method == "POST":
             tenant = tenant_of(conn, school_id)
             changes = []
             for u in staff:
-                for perm in core.PERMISSIONS:
+                for perm in all_perms:
                     want = 1 if request.form.get(f"p_{u['id']}_{perm}") else 0
+                    if perm in core.DOWNLOAD_PERMISSIONS and locks[u["id"]] in ("always", "never"):
+                        want = 0 if locks[u["id"]] == "never" else want      # teachers can never hold it; leadership needs no grant
                     cur = conn.execute("SELECT granted FROM result_workflow_permissions WHERE user_id=? AND permission=?", (u["id"], perm)).fetchone()
                     if (cur["granted"] if cur else 0) == want:
                         continue
@@ -489,7 +504,8 @@ def register_v63(app, h):
         grants = {(r["user_id"], r["permission"]): r["granted"] for r in conn.execute(
             "SELECT user_id,permission,granted FROM result_workflow_permissions WHERE school_id=?", (school_id,)).fetchall()}
         conn.close()
-        return render_template("result_permissions.html", staff=staff, perms=core.PERMISSIONS, grants=grants)
+        return render_template("result_permissions.html", staff=staff, perms=all_perms, grants=grants, locks=locks,
+                               download_keys=tuple(core.DOWNLOAD_PERMISSIONS))
 
     # ================================================================== 4. MULTIPLE STAFF ROLES
     def assignable_staff_roles():

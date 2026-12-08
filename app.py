@@ -379,7 +379,7 @@ def _check_csrf():
     if request.path.startswith("/api/"):
         # JSON endpoints authenticate with the session cookie, so they must carry the
         # CSRF token in a header (a cross-site page cannot set custom headers).
-        if "user_id" in session or "student_id" in session or "platform_admin_id" in session:
+        if "user_id" in session or "student_id" in session or "platform_admin_id" in session or "parent_id" in session:
             submitted = request.headers.get("X-CSRF-Token", "")
             expected = session.get("_csrf_token", "")
             if expected and secrets.compare_digest(submitted, expected):
@@ -1399,6 +1399,93 @@ def shows_staff_stats(conn):
     return bool(held & STAFF_STATS_RBAC_ROLES)
 
 
+# ---------- result downloads (V154) ----------
+# WHO may download / print student results, broadsheets and result reports:
+#   * the School Admin, the Principal and the Vice Principal (by position or RBAC role), always;
+#   * other KEY OFFICE HOLDERS (Sub-Admin, Exam Officer, HOD, Registrar, Bursar ...) only when the School Admin has explicitly ticked
+#     "Download / print results" for them on /admin/result-permissions (stored as the 'result.download' grant, no new table);
+#   * never a teacher who holds only teaching roles (Teacher / Subject Teacher / Class Teacher), even if a grant exists for them.
+# Teachers keep everything else: entering scores, viewing their results, the on-screen broadsheet. Students and parents use their own
+# endpoints (student_result_pdf ... / parent_result_pdf ...) and are not affected.
+RESULT_DOWNLOAD_PERMISSION = "result.download"
+DOWNLOAD_LEADERSHIP_POSITIONS = {"principal", "vice_principal"}
+DOWNLOAD_LEADERSHIP_ROLES = {"Principal", "Vice Principal", "Vice Principal / Deputy Principal", "Deputy Head"}
+TEACHING_ONLY_ROLES = {"Teacher", "Subject Teacher", "Class Teacher / Form Teacher"}
+# Every staff route that sends or prints a result sheet, broadsheet or result report. Enforced centrally in _guard_result_downloads().
+RESULT_DOWNLOAD_ENDPOINTS = frozenset({
+    "broadsheet_pdf", "broadsheet_print", "result_pdf", "result_print", "cumulative_result_pdf", "cumulative_result_print",
+    "class_results_pdf", "pdf_job_page", "pdf_job_status", "pdf_job_download",
+    "report_broadsheet", "report_subject_performance", "report_student_history",
+})
+
+
+def user_roles_and_position(conn, user_id, school_id):
+    """(set of canonical RBAC roles, position) of ANY staff member of a school, read fresh from the database."""
+    held = set()
+    u = conn.execute("SELECT position, rbac_role FROM users WHERE id=? AND school_id=?", (user_id, school_id)).fetchone()
+    if not u:
+        return held, None
+    if u["rbac_role"]:
+        held.add(canonical_rbac_role(u["rbac_role"]))
+    for a in active_role_assignments(conn, user_id, school_id):
+        held.add(canonical_rbac_role(a["role"]))
+    return held, u["position"]
+
+
+def user_can_download_results(conn, user_id, school_id, role):
+    """The single rule behind every result download/print. ``role`` is the account's login role ('admin', 'sub_admin', 'teacher' ...)."""
+    if not user_id or not school_id:
+        return False
+    if role == "admin":
+        return True
+    held, position = user_roles_and_position(conn, user_id, school_id)
+    if position in DOWNLOAD_LEADERSHIP_POSITIONS or (held & DOWNLOAD_LEADERSHIP_ROLES):
+        return True
+    if role == "teacher" and position not in FULL_ACCESS_POSITIONS and held <= TEACHING_ONLY_ROLES:
+        return False                                   # a plain teacher: no grant can unlock this
+    return v63_core.has_workflow_permission(conn, user_id, RESULT_DOWNLOAD_PERMISSION)
+
+
+def result_downloads_allowed():
+    """Can the SIGNED-IN staff member download / print results? Cached for the request; also exposed to templates (hide the buttons)."""
+    if "user_id" not in session:
+        return False
+    cached = getattr(g, "_result_downloads_ok", None)
+    if cached is None:
+        conn = get_db()
+        try:
+            cached = bool(user_can_download_results(conn, session.get("user_id"), current_school_id(), session.get("role")))
+        finally:
+            conn.close()
+        g._result_downloads_ok = cached
+    return cached
+
+
+app.jinja_env.globals["result_downloads_allowed"] = result_downloads_allowed
+DOWNLOAD_DENIED_MESSAGE = ("Downloading and printing results, broadsheets and result reports is limited to the School Admin, the Principal, "
+                           "the Vice Principal and staff the School Admin has authorised. You can still enter and view results.")
+
+
+@app.before_request
+def _guard_result_downloads():
+    """Backend enforcement: a hidden button is not security, so every download/print route is checked here before its view runs."""
+    if request.endpoint not in RESULT_DOWNLOAD_ENDPOINTS or "user_id" not in session:
+        return None                                     # not a result download, or no staff session (login_required deals with that)
+    if result_downloads_allowed():
+        return None
+    app.logger.warning("result download blocked: user=%s role=%s school=%s endpoint=%s", session.get("user_id"), session.get("role"),
+                       session.get("school_id"), request.endpoint)
+    wants_json = request.path.startswith("/api/") or request.is_json or request.accept_mimetypes.best == "application/json"
+    if wants_json:
+        resp = jsonify({"ok": False, "error": "download_not_permitted", "message": DOWNLOAD_DENIED_MESSAGE})
+    else:
+        resp = make_response(render_template("result_download_denied.html", message=DOWNLOAD_DENIED_MESSAGE))
+    resp.status_code = 403
+    resp.headers["X-Download-Policy"] = "denied"          # lets support/tests tell this block from a view's own 403
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
 def _approved_conflict_override(conn, class_id, subject_id):
     """The ONE exception to "only the assigned teacher writes": a School Admin / Sub-Admin approving "apply the offline version" of an
     open score conflict. offline_sync._apply_score replays the saved entry through the real score route inside an internal client whose
@@ -1546,7 +1633,7 @@ def inject_time_greeting():
     except Exception:
         tz = None
     hour = (datetime.datetime.now(tz) if tz else datetime.datetime.now()).hour
-    return {"time_greeting": "Good morning" if hour < 12 else ("Good afternoon" if hour < 17 else "Good evening")}
+    return {"time_greeting": greeting_for_hour(hour)}
 
 
 @app.context_processor
@@ -1607,6 +1694,7 @@ app.jinja_env.filters["contrast_ink"] = contrast_ink
 
 import branding_backgrounds
 import role_charts
+from greeting import first_name, greeting_for_hour, part_of_day   # V154: one greeting rule for server + tests
 from class_order import class_sort_key, sort_classes, level_label   # one school-order for every chart and table
 from passport_fit import save_passport, fit_passport, fit_logo   # V107: passport photographs
 from identity_rules import GENDER_CODES, GENDER_LABELS, normalise_gender, parse_dob, identity_errors   # V107: the one DOB + Gender rule
@@ -1626,7 +1714,7 @@ WELCOME_COPY = {
 }
 
 
-def welcome_header_data(kind, name=""):
+def welcome_header_data(kind, name="", hint=""):
     """V107: the data behind the shared dashboard welcome header. The heading and description come from the role (never from user input);
     the clock uses the SCHOOL's timezone (the platform owner's uses Africa/Lagos) and the server's real UTC time as its anchor."""
     heading, desc = WELCOME_COPY.get(kind, WELCOME_COPY["staff"])
@@ -1645,7 +1733,12 @@ def welcome_header_data(kind, name=""):
     except Exception:
         tzname = "Africa/Lagos"
         now = datetime.datetime.now(datetime.timezone.utc).astimezone(zoneinfo.ZoneInfo(tzname))
+    # V154: the greeting names the SIGNED-IN person (first name, titles skipped), never a hard-coded role or name. A student's own first name
+    # arrives as ``hint``; the Super Admin's name lives under its own session key.
+    who = hint if kind == "student" else ((session.get("platform_admin_name") if kind == "platform" else name) or hint)
+    first = first_name(who)
     return {"kind": kind, "heading": heading.format(name=(name or "").strip() or "there"), "description": desc, "tz": tzname,
+            "first_name": first, "greeting": greeting_for_hour(now.hour),
             "utc_ms": int(datetime.datetime.now(datetime.timezone.utc).timestamp() * 1000),
             "date": f"{now.strftime('%A')}, {now.day} {now.strftime('%B %Y')}", "time": now.strftime("%I:%M %p").lstrip("0")}
 
@@ -12890,7 +12983,9 @@ register_v63(app, dict(
     active_role_assignments=active_role_assignments, security_event=security_event, get_grading_config=get_grading_config,
     score_range_errors=score_range_errors, compute_total=compute_total, grade_for=grade_for, all_terms_for_school=all_terms_for_school,
     result_sheet_settings=result_sheet_settings, AUTO_ADVANCE=AUTO_ADVANCE, assignable_roles=assignable_roles, plan_limit_check=plan_limit_check, upsert_enrollment=upsert_enrollment,
-    staff_statistics=staff_statistics,
+    staff_statistics=staff_statistics, user_roles_and_position=user_roles_and_position, TEACHING_ONLY_ROLES=TEACHING_ONLY_ROLES,
+    FULL_ACCESS_POSITIONS=FULL_ACCESS_POSITIONS, DOWNLOAD_LEADERSHIP_ROLES=DOWNLOAD_LEADERSHIP_ROLES,
+    DOWNLOAD_LEADERSHIP_POSITIONS=DOWNLOAD_LEADERSHIP_POSITIONS,
 ))
 
 from v64_spec import register_v64
@@ -12967,6 +13062,12 @@ _offline_sync.init_offline_sync(app, login_required=login_required, current_term
                                 compute_total=compute_total, grade_for=grade_for, student_full_name=student_full_name)
 
 
+# ---------- V154: online-user monitoring ----------
+from presence_routes import register_presence
+register_presence(app, dict(get_db=get_db, INSTANCE_DIR=INSTANCE_DIR, login_required=login_required))
+
+
 if __name__ == "__main__":
     debug_mode = os.environ.get("FLASK_DEBUG", "1") == "1"
     app.run(host="0.0.0.0", port=5050, debug=debug_mode)
+

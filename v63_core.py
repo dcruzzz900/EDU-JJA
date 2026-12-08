@@ -92,6 +92,10 @@ PERMISSIONS = {
     "result.reopen": "Reopen / unpublish published results",
 }
 
+# V154: an explicit, revocable grant for KEY OFFICE HOLDERS (not teachers) to download / print results, broadsheets and result reports.
+# Deliberately NOT part of PERMISSIONS: those drive the publication workflow, and adding a key there would widen workflow access.
+DOWNLOAD_PERMISSIONS = {"result.download": "Download / print results, broadsheets and result reports"}
+
 # action -> (allowed from, new status, permission(s) that authorise it; None = submit rule, reason mandatory?)
 TRANSITIONS = {
     "submit": ({"draft", "returned", "reopened"}, "submitted", None, False),
