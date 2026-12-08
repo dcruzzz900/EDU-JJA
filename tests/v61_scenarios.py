@@ -768,7 +768,10 @@ nav = html(root.get("/platform/dashboard"))
 for label in ("Dashboard", "Schools", "Subscriptions", "Users", "Reports", "Audit Logs", "Settings"):
     check(f"Super Admin nav has: {label}", f">{'' }" in nav and label in nav.split('id="platformNav"')[1].split("</nav>")[0], label)
 navb = nav.split('id="platformNav"')[1].split("</nav>")[0]
-check("Super Admin nav is short (7 items + logout) with no duplicates", navb.count("<a ") == 8, navb.count("<a "))
+# V154: the nav keeps 7 top-level items + Logout; each group (except Dashboard) now also has a collapsible submenu of existing pages.
+_top = re.findall(r'<a class="nav-item[^"]*" href="([^"]+)"', navb)
+check("Super Admin nav is short (7 top-level items + logout) with no duplicates", len(_top) == 8 and len(set(_top)) == 8, _top)
+check("each group's submenu is collapsible (toggle + hidden panel) and every sub-link is unique within its group", navb.count('class="nav-toggle"') == 6 and all(len(set(g)) == len(g) for g in [re.findall(r'href="([^"]+)"', blk) for blk in re.findall(r'<div class="nav-sub".*?</div>', navb, re.S)]))
 check("active page is marked", 'aria-current="page"' in navb)
 check("mobile menu toggle present (v106 hamburger)", 'class="hamburger"' in nav)
 for url in ("/platform/reports", "/platform/audit-logs", "/platform/settings", "/platform/subscription-manager", "/platform/schools", "/platform/users", "/platform/control-center", "/platform/audit-history"):

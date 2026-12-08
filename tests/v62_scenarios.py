@@ -544,7 +544,9 @@ check("Print Broadsheet page renders the broadsheet", 'class="bs-page"' in bp an
 check("it contains only the broadsheet (no navigation, sidebar, buttons, forms)", all(w not in bp for w in ("app-sidebar", "topbar", "csrf_token", "top-search", "<form", "Dashboard")), [w for w in ("app-sidebar", "topbar", "csrf_token", "<form", "Dashboard") if w in bp])
 check("landscape A4 print rules", "A4 landscape" in bp and "@media print" in bp and ".bs-toolbar{display:none}" in bp)
 check("the screen broadsheet's Print button now opens the dedicated page", "broadsheet/1/print" in html(a_c.get(f"/broadsheet/1?term_id={term_id}")) and "window.print()" not in html(a_c.get(f"/broadsheet/1?term_id={term_id}")))
-check("form teacher can print their own class broadsheet", ft.get(f"/broadsheet/1/print?term_id={term_id}").status_code == 200)
+# V154: teachers (including a form teacher) may VIEW their class broadsheet but not print/download it; only School Admin, Principal, Vice Principal and explicitly authorised key office holders may.
+_r = ft.get(f"/broadsheet/1/print?term_id={term_id}")
+check("form teacher cannot print the broadsheet (V154 download restriction); the School Admin still can", _r.status_code == 403 and _r.headers.get("X-Download-Policy") == "denied" and a_c.get(f"/broadsheet/1/print?term_id={term_id}").status_code == 200)
 check("form teacher cannot print another class", ft.get(f"/broadsheet/2/print?term_id={term_id}").status_code in (302, 403))
 check("other school cannot print our broadsheet", oc.get(f"/broadsheet/1/print?term_id={term_id}").status_code in (302, 403, 404))
 check("anonymous cannot", A.app.test_client().get("/broadsheet/1/print").status_code in (302, 401, 403))
@@ -606,13 +608,13 @@ check("changes are audited", {"school_info_added", "school_info_updated", "schoo
 # ================================================================== 22 greeting, 23 AI card, 21 responsive, 24/25 menu
 dash = html(a_c.get("/dashboard"))
 # V105: the admin dashboard follows the approved design: "Welcome, <name>!" (time-based greeting is still used on the other dashboards)
-check("dashboard greeting is 'Welcome, <name>!' (no 'Good day')", "Good day" not in dash and re.search(r"<h1>Welcome, <span data-first-name>Administrator</span>!</h1>", dash) is not None, re.findall(r"<h1>.{0,120}", dash))
+check("dashboard greeting is 'Welcome, <first name>! Good morning/afternoon/night.' (no 'Good day')", "Good day" not in dash and re.search(r"<h1>Welcome, <span data-first-name>Administrator</span>! <span class=\"ad-banner-greet\"><span data-greeting>Good (morning|afternoon|night)</span>\.</span></h1>", dash) is not None, re.findall(r"<h1>Welcome.{0,200}", dash))
 js = open(os.path.join(ROOT, "static/js/shell-ui.js")).read()
-check("browser refines it to the user's local time (morning <12, afternoon <17, else evening)", "h<12?'Good morning'" in js and "h<17?'Good afternoon':'Good evening'" in js)
+check("browser refines it to the user's local time (morning 5-11, afternoon 12-17, else night)", "h>=5&&h<12?'Good morning'" in js and "h>=12&&h<18?'Good afternoon':'Good night'" in js)
 check("greeting script is loaded", "shell-ui.js" in dash)
-for hr, expect in ((6, "Good morning"), (13, "Good afternoon"), (19, "Good evening"), (23, "Good evening"), (2, "Good morning")):
-    g = "Good morning" if hr < 12 else ("Good afternoon" if hr < 17 else "Good evening")
-    check(f"hour {hr} -> {expect}" if hr != 2 else "hour 2 follows the same rule", g == expect or hr == 2)
+import greeting as _G
+for hr, expect in ((6, "Good morning"), (13, "Good afternoon"), (19, "Good night"), (23, "Good night"), (2, "Good night")):
+    check(f"hour {hr} -> {expect}", _G.greeting_for_hour(hr) == expect)
 css = open(os.path.join(ROOT, "static/css/style.css")).read()
 check("AI card: light text on the dark gradient, wraps, no clipping", re.search(r"\.ai-dashboard-banner p\{color:#e8ecff!important[^}]*overflow-wrap:anywhere", css) is not None and "flex-wrap:wrap" in css.split("V62 UI fixes")[1])
 # V105: the approved dashboard has no AI card; the AI Assistant stays one tap away in the menu

@@ -85,7 +85,8 @@ with sync_playwright() as p:
     check("header shows Offline", True)
     logout(page); page.wait_for_selector(F, timeout=20000); wait_mode(page, "offline")
     submit(page, "admin", "Pass1234"); page.wait_for_url("**/dashboard", timeout=20000); page.wait_for_selector("#shConn", timeout=20000)
-    check("the administrator signs in offline too (own key, own role)", "Okafor" not in page.content())
+    # V154: the School Admin dashboard now lists staff who are online by name, so the teacher legitimately appears there; what must not leak is her IDENTITY into the admin session.
+    check("the administrator signs in offline too (own key, own role)", "Okafor" not in page.locator("h1:has([data-first-name])").first.inner_text() and "Okafor" not in (page.evaluate("() => document.querySelector('meta[name=sh-user]').content") or ""))
 
     print("=== 4. back online: the offline copy of the page gets a fresh token ===")
     logout(page); page.wait_for_selector(F, timeout=20000); wait_mode(page, "offline")
