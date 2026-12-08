@@ -294,3 +294,6 @@
   .rs-head .rs-contact,.rs-head .rs-custominfo{font-size:8pt;overflow-wrap:anywhere}
   .rs-head-logo-center{flex-direction:row}
 }
+
+/* V154: school copyright line inside the fitted sheet (single renderer: screen, print and PDF identical) */
+.rs-sheet .rs-copyright{margin:3px 0 0;padding:0;text-align:center;font-size:6.5pt;line-height:1.2;color:#64748b;overflow-wrap:anywhere}

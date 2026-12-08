@@ -1,0 +1,21 @@
+/* V154: copyright footer, greeting line, online-users card, result-print guard */
+.site-copyright{clear:both;width:100%;box-sizing:border-box;text-align:center;font-size:.8rem;line-height:1.4;padding:14px 16px;margin:0;color:var(--muted,#64748b);overflow-wrap:anywhere}
+@media (max-width:900px){body[data-actor="1"] .site-copyright{padding-bottom:calc(84px + env(safe-area-inset-bottom,0px))}}
+@media print{.site-copyright{display:block!important;color:#444;padding:6px 0}}
+.ad-banner-greet{font-weight:600;white-space:normal}
+.online-card{padding:1rem 1.1rem;margin:0 0 1rem}
+.online-head{display:flex;align-items:center;justify-content:space-between;gap:.75rem}
+.online-title{font-size:1.05rem;margin:0;display:flex;align-items:center;gap:.5rem}
+.online-dot{width:.6rem;height:.6rem;border-radius:50%;background:#16a34a;box-shadow:0 0 0 0 rgba(22,163,74,.5);animation:onlinePulse 2s infinite}
+@keyframes onlinePulse{70%{box-shadow:0 0 0 8px rgba(22,163,74,0)}100%{box-shadow:0 0 0 0 rgba(22,163,74,0)}}
+.online-total b{font-size:1.6rem}
+.online-note{margin:.25rem 0 .6rem;font-size:.85rem}
+.online-scroll{overflow-x:auto;max-width:100%}
+.online-table th,.online-table td{white-space:nowrap}
+.online-pills{display:flex;flex-wrap:wrap;gap:.5rem;margin-bottom:.6rem}
+.online-pills span{background:rgba(22,163,74,.12);border-radius:999px;padding:.25rem .7rem;font-size:.85rem}
+.online-people{list-style:none;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:.35rem .9rem;font-size:.9rem}
+@media (prefers-reduced-motion:reduce){.online-dot{animation:none}}
+/* Staff who may not download results also cannot print the on-screen result pages (the print dialog would be a back door) */
+@media print{body.no-result-print main.content > *{display:none!important}
+body.no-result-print main.content::before{content:"Printing or saving results is restricted to the School Admin, Principal, Vice Principal and authorised staff.";display:block;padding:24px;font:16px system-ui,sans-serif}}
