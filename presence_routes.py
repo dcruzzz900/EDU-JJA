@@ -1,7 +1,7 @@
 """HTTP side of online-user monitoring (V154). See presence.py for the rules."""
 import os
 
-from flask import jsonify, render_template, request, session, redirect, url_for
+from flask import g, jsonify, render_template, request, session, redirect, url_for
 
 import presence as P
 
@@ -41,15 +41,21 @@ def register_presence(app, deps):
             conn.close()
 
     def summary_for_session():
-        """What THIS person may see: Super Admin -> whole platform; School Admin / Sub-Admin -> their own school only; anyone else -> None."""
+        """What THIS person may see: Super Admin -> whole platform; School Admin -> their own school only (the school comes from the
+        server-side session, never from the request); everyone else, Sub-Admins included -> None (V155). Cached for the request."""
+        cached = getattr(g, "_online_summary", False)
+        if cached is not False:
+            return cached
+        data = None
         try:
             if session.get("platform_admin_id"):
-                return P.platform_summary(store, schools_list())
-            if session.get("user_id") and session.get("role") in ("admin", "sub_admin") and session.get("school_id"):
-                return P.school_summary(store, session["school_id"])
+                data = P.platform_summary(store, schools_list())
+            elif session.get("user_id") and session.get("role") == "admin" and session.get("school_id"):
+                data = P.school_summary(store, session["school_id"])
         except Exception:
             app.logger.exception("online summary failed")
-        return None
+        g._online_summary = data
+        return data
 
     app.jinja_env.globals["online_users_summary"] = summary_for_session
     app.jinja_env.globals["presence_interval"] = lambda: P.heartbeat_interval()

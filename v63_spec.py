@@ -467,7 +467,9 @@ def register_v63(app, h):
         school_id = sid()
         seed_admin_permissions(conn, school_id)
         staff = conn.execute("SELECT id,name,username,role,rbac_role FROM users WHERE school_id=? AND COALESCE(is_active,1)=1 ORDER BY name", (school_id,)).fetchall()
-        all_perms = {**core.PERMISSIONS, **core.DOWNLOAD_PERMISSIONS}
+        all_perms = {**core.PERMISSIONS, **core.DOWNLOAD_PERMISSIONS, **core.REGISTER_PERMISSIONS}
+        class_teacher_ids = {r["form_teacher_id"] for r in conn.execute(
+            "SELECT DISTINCT form_teacher_id FROM classes WHERE school_id=? AND form_teacher_id IS NOT NULL", (school_id,)).fetchall()}
 
         def download_locked(u):
             """V154: School Admin / Principal / Vice Principal always may download (nothing to tick); plain teachers never may (cannot be ticked)."""
@@ -485,6 +487,8 @@ def register_v63(app, h):
             changes = []
             for u in staff:
                 for perm in all_perms:
+                    if perm in core.REGISTER_PERMISSIONS and u["id"] not in class_teacher_ids:
+                        continue                         # no checkbox shown for someone who is not a Class Teacher: leave any stored grant alone
                     want = 1 if request.form.get(f"p_{u['id']}_{perm}") else 0
                     if perm in core.DOWNLOAD_PERMISSIONS and locks[u["id"]] in ("always", "never"):
                         want = 0 if locks[u["id"]] == "never" else want      # teachers can never hold it; leadership needs no grant
@@ -505,7 +509,8 @@ def register_v63(app, h):
             "SELECT user_id,permission,granted FROM result_workflow_permissions WHERE school_id=?", (school_id,)).fetchall()}
         conn.close()
         return render_template("result_permissions.html", staff=staff, perms=all_perms, grants=grants, locks=locks,
-                               download_keys=tuple(core.DOWNLOAD_PERMISSIONS))
+                               download_keys=tuple(core.DOWNLOAD_PERMISSIONS), register_keys=tuple(core.REGISTER_PERMISSIONS),
+                               class_teacher_ids=class_teacher_ids)
 
     # ================================================================== 4. MULTIPLE STAFF ROLES
     def assignable_staff_roles():
