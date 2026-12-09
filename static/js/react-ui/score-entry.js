@@ -105,6 +105,7 @@
     var s1 = useState(""), query = s1[0], setQuery = s1[1];
     var s2 = useState(""), reason = s2[0], setReason = s2[1];
     var s3 = useState(false), bulk = s3[0], setBulk = s3[1];
+    var s4 = useState(boot.sort === "az" || boot.sort === "za" ? boot.sort : "default"), sortMode = s4[0], setSortMode = s4[1];
     var stRef = useRef(st); stRef.current = st; var reasonRef = useRef(reason); reasonRef.current = reason;
     var inflight = useRef({});
 
@@ -152,6 +153,14 @@
 
     var q = query.trim().toLowerCase();
     var visible = st.order.filter(function (id) { var r = st.rows[id]; return !q || (r.adm + " " + r.name).toLowerCase().indexOf(q) !== -1; });
+    /* V155: A-Z / Z-A is a view only: row ids, unsaved edits and statuses are untouched, so nothing is lost by re-sorting. */
+    if (sortMode !== "default") {
+      var dir = sortMode === "za" ? -1 : 1, pos = {}; st.order.forEach(function (id, i) { pos[id] = i; });
+      visible = visible.slice().sort(function (a, b) {
+        var x = st.rows[a].name.toLowerCase(), y = st.rows[b].name.toLowerCase();
+        return x < y ? -dir : (x > y ? dir : pos[a] - pos[b]);
+      });
+    }
     var entered = st.order.filter(function (id) { var r = st.rows[id]; return r.total !== null || FIELDS.some(function (f) { return String(r.vals[f.key]).trim() !== ""; }); });
     var totals = entered.map(function (id) { var r = st.rows[id]; return r.total === null ? totalOf(r.vals) : r.total; });
     var avg = totals.length ? round2(totals.reduce(function (a, b) { return a + b; }, 0) / totals.length) : null;
@@ -160,7 +169,10 @@
       st.locked && h("div", { className: "alert alert-warning", role: "alert" }, h("b", null, "Scores are locked. "), "This class's result is “" + st.lockLabel + "”, so scores cannot be changed here."),
       h("div", { className: "card p-3 mb-3" },
         h("div", { className: "row g-3 align-items-end" },
-          h("div", { className: "col-12 col-md-5" }, h("label", { className: "form-label mb-1", htmlFor: "seSearch" }, "Search students"),
+          h("div", { className: "col-12 col-md-3" }, h("label", { className: "form-label mb-1", htmlFor: "seSort" }, "Sort students"),
+            h("select", { id: "seSort", className: "form-select", value: sortMode, onChange: function (e) { setSortMode(e.target.value); try { var u = new URL(location.href); if (e.target.value === "default") u.searchParams.delete("sort"); else u.searchParams.set("sort", e.target.value); history.replaceState(null, "", u); } catch (x) { /* ignore */ } } },
+              h("option", { value: "default" }, "Register order"), h("option", { value: "az" }, "A–Z (name)"), h("option", { value: "za" }, "Z–A (name)"))),
+          h("div", { className: "col-12 col-md-4" }, h("label", { className: "form-label mb-1", htmlFor: "seSearch" }, "Search students"),
             h("input", { id: "seSearch", type: "search", className: "form-control", placeholder: "Type a name or Admission No. / Register No.", autoComplete: "off", value: query, onChange: function (e) { setQuery(e.target.value); } })),
           h("div", { className: "col-12 col-md-7" }, h("label", { className: "form-label mb-1", htmlFor: "seReason" }, "Reason for change ", h("span", { className: "muted" }, "(required once results are published)")),
             h("input", { id: "seReason", type: "text", maxLength: 300, className: "form-control" + (st.needReason && !reason.trim() ? " is-invalid" : ""), placeholder: "e.g. Score correction", value: reason, onChange: function (e) { setReason(e.target.value); } })))),
