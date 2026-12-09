@@ -1,6 +1,8 @@
 {% extends "base.html" %}
 {% block title %}Score Entry{% endblock %}
 {% block content %}
+{% macro sort_bar() %}<nav class="no-print score-sort" aria-label="Sort students" style="display:flex;gap:.4rem;align-items:center;flex-wrap:wrap;margin:.25rem 0 .75rem"><span class="muted" style="font-size:.85rem">Sort students:</span>
+{% for key, label in [('default','Register order'),('az','A–Z'),('za','Z–A')] %}<a class="btn btn-sm{% if sort_mode == key %} btn-primary{% endif %}" data-sort="{{ key }}" href="{{ url_for('score_entry', class_id=class_row.id, subject_id=subject_row.id, sort=(key if key != 'default' else None)) }}"{% if sort_mode == key %} aria-current="true"{% endif %}>{{ label }}</a>{% endfor %}</nav>{% endmacro %}
 <h1>Score Entry</h1>
 <p class="badge">{{ class_row.name }} — {{ subject_row.name }} — {{ term.session_name }} {{ term.name }}</p>
 <p style="font-size:0.85rem; color:#666;">
@@ -10,6 +12,7 @@
 {% if read_only %}
 <div class="card" role="status" style="border-left:4px solid #d97706"><b>View only.</b> {{ read_only_reason }}{% if teacher_name %} Subject teacher: <b>{{ teacher_name }}</b>.{% endif %}{% if lock.locked %} Result status: <b>{{ lock.label }}</b>.{% endif %}</div>
 <div class="no-print" style="margin-bottom:1rem;"><a class="btn btn-primary btn-sm" href="{{ url_for('score_history_view', class_id=class_row.id, subject_id=subject_row.id) }}">View Change History</a> <a class="btn btn-sm" href="{{ url_for('score_overview') }}">← All classes &amp; subjects</a></div>
+{{ sort_bar() }}
 <div class="card"><div class="table-responsive"><table class="table table-hover align-middle" id="scoreViewTable">
 <thead><tr><th>Admission No. / Register No.</th><th>Student</th><th>CA1 (/{{ config.ca1_max }})</th><th>CA2 (/{{ config.ca2_max }})</th>{% if config.ca3_max %}<th>CA3 (/{{ config.ca3_max }})</th>{% endif %}<th>Exam (/{{ config.exam_max }})</th><th>Total</th><th>Grade</th><th>Remark</th></tr></thead>
 <tbody>{% for r in view_rows %}<tr><td>{{ r.adm }}</td><td>{{ r.name }}</td>{% if r.entered %}<td>{{ r.ca1 }}</td><td>{{ r.ca2 }}</td>{% if config.ca3_max %}<td>{{ r.ca3 or 0 }}</td>{% endif %}<td>{{ r.exam }}</td><td><b>{{ r.total }}</b></td><td>{{ r.grade }}</td><td>{{ r.remark }}</td>{% else %}<td colspan="{{ 5 if config.ca3_max else 4 }}" class="muted">Not entered yet</td><td></td><td></td>{% endif %}</tr>
@@ -37,6 +40,7 @@
 
 <div id="scoreApp" data-config='{{ score_boot|tojson }}'></div>
 <div id="scoreFallback">
+{{ sort_bar() }}
 <div class="card">
     <label>Search Students</label>
     <input type="text" id="studentSearch" placeholder="Type a name or Admission No. / Register No..." autocomplete="off" class="form-control">

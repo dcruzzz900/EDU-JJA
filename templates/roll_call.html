@@ -22,7 +22,7 @@
     <p style="color:#999;">No active students in this class yet.</p>
     {% else %}
     {% if recorded %}
-    <p class="badge" style="background:#e8f5e9;color:#1b5e20">Today's attendance has been recorded. Changes need a correction with a reason.</p>
+    <p class="badge note-ok">Today's attendance has been recorded. Changes need a correction with a reason.</p>
     {% endif %}
     <form method="POST">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
