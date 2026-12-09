@@ -23,7 +23,7 @@
     if (up) return show("online");
     return core.metaGet("fingerprint").then(function (fp) {
       return core.crypto.isUnlocked(fp).then(function (open) {
-        if (open) return show("signedin");
+        if (open) { location.replace("/dashboard"); return; }      // V155: never show the "not available offline" screen to a signed-in person
         return toSignIn();
       });
     });
