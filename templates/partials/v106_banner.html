@@ -2,7 +2,7 @@
    dependency-free clock (no React needed). Usage: {% from "partials/v106_banner.html" import v106_banner %}{{ v106_banner('teacher', heading, subtitle) }} #}
 {% macro v106_banner(kind, name='', subtitle='') %}{% set w = welcome_header_data(kind, session.get('name'), name) %}
 <section class="ad-banner" data-v106-banner data-config='{{ w|tojson }}'>
-  <div><h1>{% if w.first_name %}Welcome, <span data-first-name>{{ w.first_name }}</span>! <span class="ad-banner-greet"><span data-greeting>{{ w.greeting }}</span>.</span>{% else %}{{ w.heading }}{% endif %}</h1><p>{{ subtitle or w.description }}</p></div>
+  <div><h1>{% if w.first_name %}Welcome, <span data-first-name>{{ w.first_name }}</span>! <span class="ad-banner-greet"><span data-greeting>{{ w.greeting }}</span></span>{% else %}{{ w.heading }}{% endif %}</h1><p>{{ subtitle or w.description }}</p></div>
   <div class="ad-banner-clock"><div>📅 <span data-clock-date>{{ w.date }}</span></div><div>🕐 <span data-clock-time>{{ w.time }}</span></div></div>
 </section>
 <script>
