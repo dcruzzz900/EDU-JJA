@@ -75,7 +75,7 @@ with sync_playwright() as p:
         check(f"[{name}] footer visible and not overlapping content", pg.locator(".site-copyright").first.is_visible() and pg.evaluate("(()=>{const f=document.querySelector('.site-copyright').getBoundingClientRect(),m=document.querySelector('main').getBoundingClientRect();return f.top>=m.bottom-1})()"))
         check(f"[{name}] no JavaScript errors", not errs, errs[:2]); ctx.close()
     # ---------------------------------------------------------------- greetings in the person's own time
-    for label, iso, want in (("morning", "2026-12-08T09:15:00+01:00", "Good Morning"), ("afternoon", "2026-12-08T14:30:00+01:00", "Good Afternoon"), ("night", "2026-12-08T21:05:00+01:00", "Good Night"), ("early hours", "2026-12-08T02:00:00+01:00", "Good Night"), ("noon", "2026-12-08T12:00:00+01:00", "Good Afternoon")):
+    for label, iso, want in (("morning", "2026-12-08T09:15:00+01:00", "Good Morning"), ("afternoon", "2026-12-08T14:30:00+01:00", "Good Afternoon"), ("evening", "2026-12-08T18:45:00+01:00", "Good Evening"), ("night", "2026-12-08T21:05:00+01:00", "Good Night"), ("early hours", "2026-12-08T02:00:00+01:00", "Good Night"), ("noon", "2026-12-08T12:00:00+01:00", "Good Afternoon")):
         ctx = b.new_context(viewport={"width": 1200, "height": 800}, timezone_id="Africa/Lagos"); pg = ctx.new_page(); signin(pg, "tt")
         pg.clock.install(time=iso); pg.goto(BASE + "/dashboard"); pg.wait_for_timeout(400)
         got = pg.locator("h1 [data-greeting]").first.inner_text(); who = pg.locator("h1 [data-first-name]").first.inner_text()
@@ -84,7 +84,7 @@ with sync_playwright() as p:
     ctx = b.new_context(timezone_id="America/New_York"); pg = ctx.new_page(); signin(pg, "tt"); pg.clock.install(time="2026-12-08T09:00:00-05:00"); pg.goto(BASE + "/dashboard"); pg.wait_for_timeout(300)
     check("greeting follows the DEVICE's local time (New York 09:00 = morning, whatever the school clock says)", pg.locator("h1 [data-greeting]").first.inner_text() == "Good Morning"); ctx.close()
     ctx = b.new_context(timezone_id="Africa/Lagos"); pg = ctx.new_page(); signin(pg, "root"); pg.clock.install(time="2026-12-08T20:00:00+01:00"); pg.goto(BASE + "/platform/dashboard"); pg.wait_for_timeout(300)
-    check("super admin greeting 'Welcome, Augustine! Good Evening'", "Welcome, Augustine! Good Evening" in pg.locator("h1:has([data-first-name])").first.inner_text().replace("\n", " ")); ctx.close()
+    check("super admin greeting 'Welcome, Augustine! Good Evening' (20:00)", "Welcome, Augustine! Good Evening" in pg.locator("h1:has([data-first-name])").first.inner_text().replace("\n", " ")); ctx.close()
     # ---------------------------------------------------------------- live online counts
     ctx = b.new_context(viewport={"width": 1200, "height": 800}); pg = ctx.new_page(); signin(pg, ADMIN); pg.goto(BASE + "/dashboard"); pg.wait_for_timeout(500)
     before = int(pg.locator("[data-online-total]").first.inner_text())
