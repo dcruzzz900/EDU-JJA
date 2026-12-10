@@ -8,7 +8,6 @@ any and remains separate from SQLite startup.
 from __future__ import annotations
 
 from pg_migrations.postgres_migrations import PostgresMigration
-from pg_migrations.postgres_catalog_checks import TABLE_CONSTRAINTS_SQL
 
 MIGRATION_VERSION = 129
 MIGRATION_NAME = "create_custom_fields"
@@ -95,7 +94,8 @@ def apply_custom_fields(conn) -> None:
         raise RuntimeError(f"custom_fields columns incompatible: missing={missing}, wrong={wrong}")
 
     constraint_rows = conn.execute(
-        TABLE_CONSTRAINTS_SQL,
+        "SELECT constraint_name, constraint_type FROM information_schema.table_constraints "
+        "WHERE table_schema = current_schema() AND table_name = ?",
         ("custom_fields",),
     ).fetchall()
     constraints = {str(r["constraint_name"]): str(r["constraint_type"]).upper() for r in constraint_rows}

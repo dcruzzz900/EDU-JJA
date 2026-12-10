@@ -7,7 +7,6 @@ SQLite startup and the existing offline-sync path.
 from __future__ import annotations
 
 from pg_migrations.postgres_migrations import PostgresMigration
-from pg_migrations.postgres_catalog_checks import TABLE_CONSTRAINTS_SQL
 
 MIGRATION_VERSION = 137
 MIGRATION_NAME = "create_parent_consent_events"
@@ -112,7 +111,8 @@ def apply_parent_consent_events(conn) -> None:
         raise RuntimeError(f"parent_consent_events foreign keys incompatible: {sorted(actual_fks)}")
 
     constraint_rows = conn.execute(
-        TABLE_CONSTRAINTS_SQL,
+        "SELECT constraint_name, constraint_type FROM information_schema.table_constraints "
+        "WHERE table_schema = current_schema() AND table_name = ?",
         ("parent_consent_events",),
     ).fetchall()
     if not any(str(r["constraint_type"]).upper() == "CHECK" for r in constraint_rows):
