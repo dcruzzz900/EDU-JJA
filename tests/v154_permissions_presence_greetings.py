@@ -14,8 +14,8 @@ def check(n, c, extra=""):
     if not c: bad.append(n)
 
 # ------------------------------------------------------------------ pure units: greetings
-check("greeting bands (V155)", [G.greeting_for_hour(h) for h in (0, 4, 5, 11, 12, 16, 17, 20, 21, 23)] ==
-      ["Good Night", "Good Night", "Good Morning", "Good Morning", "Good Afternoon", "Good Afternoon", "Good Evening", "Good Evening", "Good Night", "Good Night"])
+check("greeting buckets", [G.greeting_for_hour(h) for h in (0, 4, 5, 11, 12, 17, 18, 23)] ==
+      ["Good night", "Good night", "Good morning", "Good morning", "Good afternoon", "Good afternoon", "Good night", "Good night"])
 check("first name skips titles / takes first given name",
       (G.first_name("Mrs Magdaline Boniface"), G.first_name("Mr. James Augustine Enemona"), G.first_name("Augustine"), G.first_name("  "), G.first_name("Dr", "X"))
       == ("Magdaline", "James", "Augustine", "", "X"))
@@ -176,8 +176,8 @@ check("deactivated account cannot heartbeat", TS.post("/api/presence/heartbeat",
 c = get_db(); c.execute("UPDATE users SET name='Mr. Augustine Danladi' WHERE id=?", (form_t,)); c.commit(); c.close()
 TF2 = login("tform")
 def banner(cl, path): return cl.get(path).get_data(as_text=True)
-h = banner(TF2, "/dashboard"); m = re.search(r'Welcome, <span data-first-name>([^<]*)</span>! <span class="ad-banner-greet"><span data-greeting>(Good [A-Za-z]+)</span></span>', h)
-check("teacher greeting uses the account's first name and a greeting", bool(m) and m.group(1) == "Augustine" and m.group(2) in ("Good Morning", "Good Afternoon", "Good Evening", "Good Night"), (m.groups() if m else h[:0]))
+h = banner(TF2, "/dashboard"); m = re.search(r'Welcome, <span data-first-name>([^<]*)</span>! <span class="ad-banner-greet"><span data-greeting>(Good [a-z]+)</span>\.', h)
+check("teacher greeting uses the account's first name and a greeting", bool(m) and m.group(1) == "Augustine" and m.group(2) in ("Good morning", "Good afternoon", "Good night"), (m.groups() if m else h[:0]))
 h = banner(SU, "/platform/dashboard"); m = re.search(r'Welcome, <span data-first-name>([^<]*)</span>!', h)
 check("super admin greeting uses their first name", bool(m) and m.group(1) == "Root", m.groups() if m else None)
 check("school admin greeting uses their first name", "Welcome, <span data-first-name>Grace</span>!" in banner(login(admin_uname), "/dashboard"))

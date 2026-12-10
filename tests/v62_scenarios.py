@@ -608,12 +608,12 @@ check("changes are audited", {"school_info_added", "school_info_updated", "schoo
 # ================================================================== 22 greeting, 23 AI card, 21 responsive, 24/25 menu
 dash = html(a_c.get("/dashboard"))
 # V105: the admin dashboard follows the approved design: "Welcome, <name>!" (time-based greeting is still used on the other dashboards)
-check("dashboard greeting is 'Welcome, <first name>! Good Morning/Afternoon/Evening/Night' (no 'Good day')", "Good day" not in dash and re.search(r"<h1>Welcome, <span data-first-name>Administrator</span>! <span class=\"ad-banner-greet\"><span data-greeting>Good (Morning|Afternoon|Evening|Night)</span></span></h1>", dash) is not None, re.findall(r"<h1>Welcome.{0,200}", dash))
+check("dashboard greeting is 'Welcome, <first name>! Good morning/afternoon/night.' (no 'Good day')", "Good day" not in dash and re.search(r"<h1>Welcome, <span data-first-name>Administrator</span>! <span class=\"ad-banner-greet\"><span data-greeting>Good (morning|afternoon|night)</span>\.</span></h1>", dash) is not None, re.findall(r"<h1>Welcome.{0,200}", dash))
 js = open(os.path.join(ROOT, "static/js/shell-ui.js")).read()
-check("browser refines it to the user's local time (Morning 5-11, Afternoon 12-16, Evening 17-20, Night 21-4)", "h>=5&&h<12?'Good Morning'" in js and "h>=12&&h<17?'Good Afternoon'" in js and "h>=17&&h<21?'Good Evening':'Good Night'" in js)
+check("browser refines it to the user's local time (morning 5-11, afternoon 12-17, else night)", "h>=5&&h<12?'Good morning'" in js and "h>=12&&h<18?'Good afternoon':'Good night'" in js)
 check("greeting script is loaded", "shell-ui.js" in dash)
 import greeting as _G
-for hr, expect in ((6, "Good Morning"), (13, "Good Afternoon"), (19, "Good Evening"), (23, "Good Night"), (2, "Good Night")):
+for hr, expect in ((6, "Good morning"), (13, "Good afternoon"), (19, "Good night"), (23, "Good night"), (2, "Good night")):
     check(f"hour {hr} -> {expect}", _G.greeting_for_hour(hr) == expect)
 css = open(os.path.join(ROOT, "static/css/style.css")).read()
 check("AI card: light text on the dark gradient, wraps, no clipping", re.search(r"\.ai-dashboard-banner p\{color:#e8ecff!important[^}]*overflow-wrap:anywhere", css) is not None and "flex-wrap:wrap" in css.split("V62 UI fixes")[1])
