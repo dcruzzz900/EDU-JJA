@@ -437,14 +437,9 @@ async function handleNavigation(request) {
         if (page) return page;
       }
     }
-    /* V155: a signed-in person who opens a page that was never saved is NOT shown a "not available offline" screen: they are taken to their
-       saved dashboard (the page they can always use offline). Only if even that is missing does the sign-in page below appear. */
-    if (user && key) {
-      const dash = await getPage(user, key, '/dashboard');
-      if (dash) return url.pathname === '/dashboard' ? dash : Response.redirect(new URL('/dashboard', self.location.origin).href, 302);
-    }
-    // Nobody is signed in on this device (or nothing at all is saved): show the ONE login page, which signs in offline when the connection is down.
-    { const lg = await loginShell(); if (lg) return lg; }
+    // Nobody is signed in on this device (or the person is on the login page itself): show the ONE login page, which signs in offline
+    // when the connection is down. A signed-in person asking for a page that was never saved gets the "not available offline" page.
+    if (isLogin || !(user && key)) { const lg = await loginShell(); if (lg) return lg; }
     const shell = await (await caches.open(STATIC_CACHE)).match('/offline');
     return shell || new Response('You are offline.', { status: 503, headers: { 'Content-Type': 'text/plain' } });
   }
