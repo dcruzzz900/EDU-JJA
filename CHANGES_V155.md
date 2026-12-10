@@ -1,31 +1,41 @@
-# V155 — sorting, admission-number permission, greeting, online counter, theme + offline fixes
+# V155 - grantable downloads, admission-number editing, score sorting, greetings, online counter, theme consistency
 
-## What changed
-- **Offline notice removed for signed-in people.** Opening a page that was never saved now goes to the saved dashboard
-  (`static/service-worker.js`, `static/js/offline/offline-login.js`, `templates/offline.html`). The "not opened on this device yet"
-  text no longer appears; the offline page footer sits under the box.
-- **Result downloads** (V154): unchanged; admin-granted `result.download` permission still applies.
-- **Score Entry A–Z / Z–A.** `?sort=az|za|default` (server, works without JavaScript, unknown values ignored) plus a live
-  "Sort students" select in the grid that keeps unsaved scores. Sorts by the on-screen name; default stays register order.
-- **Admission / Register No. permission.** New grant `register.edit_admission_no` (stored in `result_workflow_permissions`,
-  no migration). School Admin ticks it per assigned Class Teacher on *Admin → Result workflow permissions*; unticking revokes at
-  once. Without it the field is read-only and other edits still save. Numbers must be unique **within a class**; the same number
-  may exist in different classes (DB triggers already enforce this; friendly pre-checks added). Changes are audited
-  (`student_admission_no_changed`). School Admin / Sub-Admin keep their existing right.
-- **Greeting** is exactly `Welcome, James! Good Morning|Afternoon|Evening|Night` (no full stop), from the account's first name and
-  the device's local time. Bands: Morning 05–11, Afternoon 12–16, Evening 17–20, Night 21–04.
-- **Online-users counter.** Small circular button in the top bar (`partials/online_bubble.html`), Super Admin and School Admin only
-  (Sub-Admins no longer see it). Click/tap opens the list of people online; refreshes live. Super Admin sees all schools (with school
-  names); School Admin sees only their own school. Others get 403 from `/api/presence/online`.
-- **Themes.** Fixed surfaces that ignored dark mode: result-style picker, billing-audit page (now theme-aware), roll-call / promote /
-  notification / school-settings inline colours, and the Online/Offline connection chip (contrast was ~1.5:1, now >10:1). Super Admin's
-  theme and text size are now saved to the account like everyone else's.
+Built on V154. No database migrations and no new tables in school.db / PostgreSQL.
+
+## 1. Result downloads (revised)
+School Admin, Principal and Vice Principal always can download/print results, broadsheets and result reports. ANY other staff member,
+teachers included, can only while the School Admin ticks "Download / print results" on /admin/result-permissions (stored as the existing
+`result.download` grant). Revoking blocks on the next request. Backend guard unchanged in shape (13 routes, 403 + X-Download-Policy header).
+
+## 2. Admission numbers in My Class Register
+New per-teacher grant `student.edit_admission_no` (same permissions screen, tickable only for assigned Class Teachers). School Admin and
+Sub-Admin may always edit. A Class Teacher may edit ONLY their own class's students; without the grant the field is read-only and a forged
+change is refused and audited (`student_admission_no_edit_denied`). Changes are audited (`student_admission_no_changed`: old -> new, actor, class)
+and the login alias (register_no) follows when it mirrored the old number. Uniqueness: per class, case-insensitive (DB index + trigger already
+enforced this since V104); other classes may reuse a number. Duplicate message now says "in this class".
+
+## 3. Score Entry sorting
+"Sort students": Admission No. (default) / Name A-Z / Name Z-A, in the React grid and the classic fallback form. Display-only: rows are keyed by
+student id, so a score can never move to another student. Not stored in the browser (the app keeps no browser storage besides the theme).
+
+## 4. Greeting
+"Welcome, <first name>! Good Morning|Afternoon|Evening|Night" - Morning 05-11, Afternoon 12-16, Evening 17-20, Night 21-04, device-local time.
+
+## 5. Online counter
+Small circular live counter in the topbar, Super Admin and School Admin (role `admin`) only; click lists who is online (staff names; students
+and parents counted). Sub-Admins, teachers, students and parents see nothing and the API answers 403.
+
+## 6. Theme consistency
+New `static/css/theme-v155.css` (loaded last). Fixes found by `tools/theme_audit.py` (every page per role, both themes, plus sample components):
+connection chip, footer, pagination, preformatted text, inline-styled panels, status badges, grey placeholders, link/KPI/badge colours,
+row headers, header labels. Default brand-blue fallback in theme.css darkened to #1d63dc (white-on-blue 5.4:1); saved school colours unchanged.
+Super Admin theme is now saved on the server; the server choice is mirrored to the device (sign-in page matches) and a choice made on the
+sign-in page is adopted into the account at first sign-in. Standalone billing-audit page follows the theme.
+
+## 7. Offline page
+Footer fixed (it sat beside the card with low contrast). A signed-in person asking for a page never saved on the device now goes to the saved
+dashboard with a one-time notice (`/__sw/offline-miss`); the "You're offline" page remains only when nothing is saved.
 
 ## Tests
-`python tests/v155_requirements.py` (80 checks) and `python tests/v155_browser.py` (desktop + phone, greeting at 5 device times, live
-counter, grid sorting, dark-theme persistence). The browser test serves React from a local bundle when the machine has no internet.
-Old greeting-format assertions in V62 / V107 / V154 tests were updated. `v112_dark_audit`: 0 low-contrast pages (admin 109, teacher 104,
-platform 35).
-
-## Known, pre-existing (same failures on the V154 zip)
-test_v149_behavior, test_v149_file_storage, v105, v107 (registrar enrolment), v112_enhancements, v112_browser, v113, v151, v61, v64, v71, v95, v96.
+New: tests/v155_permissions_admission_http.py (53 checks), tests/v155_browser_scenarios.py (45 checks; builds a test-only React bundle when the CDN
+is unreachable). Updated for the new contract: v154 suites, v61, v62, v107, v116. All other existing scripts match their V153 results.
