@@ -2,8 +2,9 @@
 <style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#00135b;color:#fff;font-family:system-ui,Arial,Helvetica,sans-serif;text-align:center;padding:24px}
 .box{max-width:400px;width:100%}img{border-radius:22px}h1{font-size:1.3rem}p{line-height:1.55;color:#cfe0ff}
 input{width:100%;box-sizing:border-box;padding:12px;border-radius:10px;border:0;margin:6px 0;font-size:1rem}
-button,a.btn{display:inline-block;margin:6px;padding:12px 20px;border:0;border-radius:12px;background:#2f7bff;color:#fff;font-size:1rem;font-weight:700;text-decoration:none;cursor:pointer}
-button.alt{background:#475569}.msg{min-height:1.4em;color:#ffb4b4;font-weight:600}details{margin:4px 0;color:#cfe0ff;text-align:left}[hidden]{display:none!important}</style></head>
+button,a.btn{display:inline-block;margin:6px;padding:12px 20px;border:0;border-radius:12px;background:#2563eb;color:#fff;font-size:1rem;font-weight:700;text-decoration:none;cursor:pointer}
+button.alt{background:#475569}.msg{min-height:1.4em;color:#ffb4b4;font-weight:600}details{margin:4px 0;color:#cfe0ff;text-align:left}[hidden]{display:none!important}
+.copy{margin-top:28px;font-size:.78rem;line-height:1.4;color:#b6c8ee;overflow-wrap:anywhere}</style></head>
 <body><div class="box"><img src="/static/icons/icon-192.png?v=3" width="88" height="88" alt="">
 <h1 id="title">You're offline</h1>
 <section id="signin" hidden>
@@ -17,11 +18,11 @@ button.alt{background:#475569}.msg{min-height:1.4em;color:#ffb4b4;font-weight:60
   </form>
 </section>
 <section id="signedin" hidden>
-  <p>Opening your dashboard&hellip;</p>
+  <p>This page has not been opened on this device yet, so it is not available offline. Everything else you have already used is.</p>
   <a class="btn" href="/dashboard">Open dashboard</a><button class="alt" id="switch" type="button">Sign out</button>
 </section>
 <section id="online" hidden><p>You are back online.</p><a class="btn" href="/login">Sign in</a></section>
 <noscript><p>JavaScript is needed for offline sign-in.</p></noscript>
-<footer style="font:12px/1.4 system-ui,sans-serif;color:#9fb3e8;padding:14px 0 0">© 2026 GOVERNMENT SECONDARY SCHOOL GONIN GORA. All rights reserved</footer>
+<footer class="copy">© 2026 GOVERNMENT SECONDARY SCHOOL GONIN GORA. All rights reserved</footer>
 </div>
 <script src="/static/js/offline/offline-core.js"></script><script src="/static/js/offline/offline-login.js"></script></body></html>

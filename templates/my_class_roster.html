@@ -6,7 +6,7 @@
 <p class="muted hlp-b" style="font-size:0.9rem;">
     Enter your students' names exactly as written in your class register. You can add new
     students here and correct existing names, Admission No. / Register No., or parent
-    contact details.{% if not can_edit_adm %} Admission / Register Nos. are locked for you; the School Admin can allow you to correct them.{% else %} A number must be unique in this class (the same number may be used in another class).{% endif %}
+    contact details.
 </p></details>
 
 <a class="btn btn-primary btn-sm" href="{{ url_for('roll_call', class_id=class_row.id) }}">Take Today's Roll Call</a>
@@ -83,7 +83,7 @@
                 <form method="POST" action="{{ url_for('my_class_edit_student', class_id=class_row.id, student_id=s.id) }}"
                       style="display:flex; gap:0.5rem; flex-wrap:wrap; align-items:flex-end; padding:0.5rem 0;">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-                    <div><label>Adm./Reg. No.</label><input type="text" name="admission_no" value="{{ s.admission_no }}" style="width:7rem;" required class="form-control"{% if not can_edit_adm %} readonly aria-readonly="true" title="Only the School Admin can allow you to change this."{% endif %}></div>
+                    <div><label>Adm./Reg. No.</label>{% if can_edit_adm %}<input type="text" name="admission_no" value="{{ s.admission_no }}" style="width:7rem;" required maxlength="40" class="form-control" data-admission-input>{% else %}<input type="text" value="{{ s.admission_no }}" style="width:7rem;" readonly class="form-control" title="Only the School Admin, or a Class Teacher the School Admin has authorised, can change admission numbers" data-admission-readonly><input type="hidden" name="admission_no" value="{{ s.admission_no }}">{% endif %}</div>
                     <div><label>First Name</label><input type="text" name="first_name" value="{{ s.first_name }}" required class="form-control"></div>
                     <div><label>Last Name</label><input type="text" name="last_name" value="{{ s.last_name }}" required class="form-control"></div>
                     <div><label>Other Names</label><input type="text" name="other_names" value="{{ s.other_names or '' }}" class="form-control"></div>
