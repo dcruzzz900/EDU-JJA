@@ -1756,8 +1756,6 @@ def current_actor():
         return ("student", session["student_id"])
     if session.get("parent_id"):
         return ("parent", session["parent_id"])
-    if session.get("platform_admin_id"):                 # V155: the Super Admin's theme / text size now follow the person across devices too
-        return ("platform", session["platform_admin_id"])
     return None
 
 
@@ -7106,36 +7104,10 @@ def my_class_roster(class_id):
     students = conn.execute(
         "SELECT * FROM students WHERE class_id=? AND is_active=1 ORDER BY admission_no, last_name", (class_id,)
     ).fetchall()
-    can_edit_adm = can_edit_admission_no(conn, class_id)
     conn.close()
     return render_template(
-        "my_class_roster.html", class_row=class_row, students=students, student_full_name=student_full_name,
-        can_edit_adm=can_edit_adm
+        "my_class_roster.html", class_row=class_row, students=students, student_full_name=student_full_name
     )
-
-
-REGISTER_ADMISSION_PERMISSION = "register.edit_admission_no"
-
-
-def can_edit_admission_no(conn, class_id):
-    """V155: may the signed-in person change student Admission / Register Nos. in THIS class's register?
-    School Admin / Sub-Admin: yes. A Class Teacher: only for a class they are assigned to AND only while the School Admin's grant is ticked
-    (read fresh from the database on every request, so revoking takes effect immediately). Everyone else: no."""
-    if session.get("role") in ("admin", "sub_admin"):
-        return True
-    uid = session.get("user_id")
-    if not uid or class_id not in form_teacher_class_ids(conn, uid):
-        return False
-    return v63_core.has_workflow_permission(conn, uid, REGISTER_ADMISSION_PERMISSION)
-
-
-def admission_no_taken(conn, class_id, admission_no, exclude_student_id=None):
-    """V155: True when another student of THIS class already has that Admission / Register No. (trimmed, case-insensitive).
-    The same number may exist in a different class, so the check is never wider than the class."""
-    row = conn.execute(
-        "SELECT 1 FROM students WHERE class_id=? AND LOWER(TRIM(admission_no))=LOWER(TRIM(?)) AND id<>? LIMIT 1",
-        (class_id, admission_no, exclude_student_id or 0)).fetchone()
-    return bool(row)
 
 
 def _require_own_class(conn, class_id):
@@ -7431,28 +7403,12 @@ def my_class_edit_student(class_id, student_id):
             for _e in _ierrs:
                 flash(_e, "error")
             return redirect(request.referrer or url_for("dashboard"))
-        # Administrative status stays with the school administration. The Admission No. / Register No. can also be changed by an assigned
-        # Class Teacher, but only while the School Admin has granted that permission (V155).
+        # Protected fields (Admission No. / Register No., administrative status) can only be changed by the school administration.
         if not is_school_admin_user:
             status = existing_student["status"] or "Active"
-        old_adm = existing_student["admission_no"]
-        protected_admission_no = old_adm
-        submitted_adm = (request.form.get("admission_no") or "").strip()
-        if submitted_adm != (old_adm or "").strip() or not submitted_adm:
-            if not can_edit_admission_no(conn, class_id):
-                if submitted_adm and submitted_adm != (old_adm or "").strip():
-                    flash("You do not have permission to change Admission / Register Nos. Other details were saved. Ask the School Admin if this should change.", "error")
-            elif not submitted_adm:
-                conn.close()
-                flash("Admission No. / Register No. cannot be empty.", "error")
-                return redirect(url_for("my_class_roster", class_id=class_id))
-            elif admission_no_taken(conn, class_id, submitted_adm, exclude_student_id=student_id):
-                conn.close()
-                flash(f"Admission No. / Register No. '{submitted_adm}' is already used by another student in this class. "
-                      "(The same number may be used in a different class.) Nothing was changed.", "error")
-                return redirect(url_for("my_class_roster", class_id=class_id))
-            else:
-                protected_admission_no = submitted_adm
+            protected_admission_no = existing_student["admission_no"]
+        else:
+            protected_admission_no = request.form["admission_no"].strip()
         conn.execute(
             "UPDATE students SET first_name=?, last_name=?, other_names=?, admission_no=?, gender=?, "
             "date_of_birth=?, religion=?, parent_name=?, parent_address=?, parent_email=?, parent_phone=?, parent_relationship=?, "
@@ -7479,10 +7435,6 @@ def my_class_edit_student(class_id, student_id):
         )
         conn.commit()
         student_name = f"{request.form['first_name'].strip()} {request.form['last_name'].strip()}"
-        if protected_admission_no != old_adm:
-            log_audit(conn, session["role"], session.get("name"), "student_admission_no_changed",
-                      f"{student_name}: Admission/Register No. '{old_adm}' -> '{protected_admission_no}'",
-                      school_id=current_school_id(), class_id=class_id)
         if status != (existing_student["status"] or "Active"):
             log_audit(conn, session["role"], session.get("name"), "student_status_changed",
                       f"{student_name}: {existing_student['status'] or 'Active'} -> {status}",
@@ -7493,7 +7445,7 @@ def my_class_edit_student(class_id, student_id):
         flash("Student details updated.", "success")
     except sqlite3.IntegrityError:
         conn.rollback()
-        flash("That Admission No. / Register No. is already used by another student in this class.", "error")
+        flash("That Admission No. / Register No. is already used by another student in this school.", "error")
     except Exception:
         conn.rollback()
         app.logger.exception("Roster student edit failed")
@@ -7504,25 +7456,7 @@ def my_class_edit_student(class_id, student_id):
 
 # ---------- score entry (teacher) ----------
 
-SCORE_SORT_MODES = ("default", "az", "za")
-
-
-def score_sort_mode(raw):
-    """V155: the Score Entry order the person asked for. Anything unknown means the school's normal register order."""
-    raw = (raw or "").strip().lower()
-    return raw if raw in SCORE_SORT_MODES else "default"
-
-
-def sort_students_for_scores(students, mode):
-    """V155: A-Z / Z-A by the name shown on screen (Surname Firstname Othername), case- and accent-insensitive; ties keep register order."""
-    mode = score_sort_mode(mode)
-    rows = list(students)
-    if mode == "default":
-        return rows
-    return sorted(rows, key=lambda r: student_full_name(r).casefold(), reverse=(mode == "za"))
-
-
-def _score_boot(class_row, subject_row, config, students, existing, grade_bands, lock, sort_mode="default"):
+def _score_boot(class_row, subject_row, config, students, existing, grade_bands, lock):
     """V106: everything the React score grid needs, as plain JSON (fields + their maximums, grade bands, lock, students + saved scores)."""
     fields = [{"key": "ca1", "label": "CA1", "max": config["ca1_max"]}, {"key": "ca2", "label": "CA2", "max": config["ca2_max"]}]
     if ca3_enabled(config):
@@ -7537,7 +7471,7 @@ def _score_boot(class_row, subject_row, config, students, existing, grade_bands,
             rec[f["key"]] = (ex[f["key"]] if ex is not None else None)
         rows.append(rec)
     return {"fields": fields, "bands": [{"grade": b["grade"], "remark": b["remark"], "min_score": b["min_score"], "max_score": b["max_score"]} for b in grade_bands],
-            "lock": lock, "students": rows, "csrf": get_csrf_token(), "sort": sort_mode,
+            "lock": lock, "students": rows, "csrf": get_csrf_token(),
             "save_url": url_for("api_score_row", class_id=class_row["id"], subject_id=subject_row["id"])}
 
 
@@ -7629,8 +7563,6 @@ def score_entry(class_id, subject_id):
     students = conn.execute(
         "SELECT * FROM students WHERE class_id=? AND is_active=1 ORDER BY admission_no, last_name", (class_id,)
     ).fetchall()
-    sort_mode = score_sort_mode(request.args.get("sort"))
-    students = sort_students_for_scores(students, sort_mode)
     existing = {
         row["student_id"]: row
         for row in conn.execute(
@@ -7662,8 +7594,7 @@ def score_entry(class_id, subject_id):
         class_row=class_row, subject_row=subject_row, term=term, student_full_name=student_full_name,
         grade_bands=grade_bands, lock=lock, use_ca3=ca3_enabled(config),
         read_only=read_only, read_only_reason=_write_denied, view_rows=view_rows, teacher_name=teacher_name,
-        score_boot=None if read_only else _score_boot(class_row, subject_row, config, students, existing, grade_bands, lock, sort_mode),
-        sort_mode=sort_mode,
+        score_boot=None if read_only else _score_boot(class_row, subject_row, config, students, existing, grade_bands, lock),
     )
 
 
