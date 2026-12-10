@@ -423,3 +423,18 @@
     }).catch(function () {});
   });
 })();
+
+
+/* V155: "that page is not saved on this device" notice. The service worker sends a signed-in person to their saved dashboard instead of a
+   dead-end page; this tells them why, once. Only asked for while offline, so online use costs nothing. */
+(function () {
+  'use strict';
+  if (navigator.onLine !== false || !('serviceWorker' in navigator) || !document.body || document.body.getAttribute('data-actor') !== '1') return;
+  fetch('/__sw/offline-miss', { cache: 'no-store' }).then(function (r) { return r.ok ? r.json() : null; }).then(function (d) {
+    if (!d || !d.miss) return;
+    var n = document.createElement('div'); n.setAttribute('role', 'status'); n.className = 'offline-miss-note';
+    n.textContent = 'That page has not been opened on this device yet, so it is not available offline. You are back on your dashboard.';
+    var x = document.createElement('button'); x.type = 'button'; x.setAttribute('aria-label', 'Dismiss'); x.textContent = '\u00d7'; x.addEventListener('click', function () { n.remove(); });
+    n.appendChild(x); document.body.appendChild(n); setTimeout(function () { if (n.parentNode) n.remove(); }, 9000);
+  }).catch(function () {});
+})();
