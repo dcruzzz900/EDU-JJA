@@ -6,7 +6,7 @@
   function stored() { try { var t = localStorage.getItem(KEY); return t === 'dark' || t === 'light' ? t : null; } catch (e) { return null; } }
   function current() { return root.getAttribute('data-bs-theme') === 'dark' ? 'dark' : 'light'; }
   var SCALES = [90, 100, 115, 130, 150], body = document.body;
-  var signedIn = body && body.getAttribute('data-actor') === '1', prefsUrl = body && body.getAttribute('data-prefs-url');
+  var signedIn = body && (body.getAttribute('data-actor') === '1' || body.getAttribute('data-platform') === '1'), prefsUrl = body && body.getAttribute('data-prefs-url');
   /* V107: the choice is kept per person on the server (follows them across devices) and mirrored on the device (works signed-out) */
   function csrf() { var m = document.querySelector('input[name="csrf_token"]'); return m ? m.value : (window.__csrf || ''); }
   var saveTimer = null;
@@ -15,7 +15,7 @@
     clearTimeout(saveTimer);
     saveTimer = setTimeout(function () {
       var cur = { theme: current(), font_scale: scale() };
-      fetch(prefsUrl, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': (document.body.getAttribute('data-csrf') || csrf()) },
+      fetch(prefsUrl, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': (document.body.getAttribute('data-csrf') || document.body.getAttribute('data-presence-csrf') || csrf()) },
         body: JSON.stringify(Object.assign(cur, patch)) }).catch(function () {});
     }, 350);
   }
@@ -61,5 +61,13 @@
   }
   window.addEventListener('storage', function (e) { if (e.key === KEY && (e.newValue === 'dark' || e.newValue === 'light')) paint(e.newValue, false); });
   paint(current(), false); paintScale(scale(), false);
+  /* V155: the theme follows the PERSON across navigation, devices and sign-ins.
+     - signed in with a saved choice: that choice wins and is mirrored on this device, so the sign-in page and the next sign-in match it;
+     - signed in with no saved choice but a device choice (made on the sign-in page, say): it is adopted into the account once. */
+  if (signedIn) {
+    var srv = root.getAttribute('data-server-theme');
+    if (srv === 'dark' || srv === 'light') { try { localStorage.setItem(KEY, srv); } catch (e) {} }
+    else { var dev = stored(); if (dev) savePrefs({ theme: dev }); }
+  }
   window.SchoolHubTheme = { get: current, set: function (t) { paint(t === 'dark' ? 'dark' : 'light', true); } };
 })();
