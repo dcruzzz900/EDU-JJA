@@ -139,10 +139,14 @@ def register_v64(app, h):
             add(act("review_results", "Results Awaiting Review", "✔", url_for("result_workflow"), "Results",
                     "attention" if n else ("pending" if ready else "available"), f"{n} Awaiting Review" if n else (f"{ready} Ready to Publish" if ready else None)))
 
+        caps = app.jinja_env.globals["nav_caps"]()          # V155: the ONE capability model that also drives the menus and the route gate
         if not is_admin:
-            add(act("timetable", "View Timetable", "▥", url_for("timetable_hub"), "Daily"))
-            add(act("materials", "Learning Materials", "▤", url_for("materials"), "Daily"))
-        add(act("messages", "Messages", "✉", url_for("teacher_parent_messages"), "Daily"))
+            if caps.timetable:
+                add(act("timetable", "View Timetable", "▥", url_for("timetable_hub"), "Daily"))
+            if caps.materials:
+                add(act("materials", "Learning Materials", "▤", url_for("materials"), "Daily"))
+        if is_admin or caps.parent_messages:
+            add(act("messages", "Messages", "✉", url_for("teacher_parent_messages"), "Daily"))
         add(act("notifications", "Notifications", "🔔", url_for("notifications_inbox"), "Daily"))
         add(act("my_profile", "My Profile", "☺", url_for("my_profile"), "Daily"))
         return acts, sorted(roles)

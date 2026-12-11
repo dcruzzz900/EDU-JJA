@@ -3760,6 +3760,11 @@ def dashboard():
             {"label": "My Profile", "icon": "🙂", "badge": "", "url": url_for("my_profile")},
             {"label": "Learning Materials", "icon": "📘", "badge": "", "url": url_for("materials")},
         ]
+        # V155: a tile only appears when the central access policy lets this person open what it links to (same rule as the menus and the 403 gate)
+        _tile_feature = {"Score Entry": ("score_entry", "teaching_workspace"), "My Classes": ("my_classes",), "Take Class Attendance": ("student_attendance",),
+                         "Submit Results for Review": ("result_workflow",), "Show Results": ("results",), "View Timetable": ("timetable",), "Learning Materials": ("materials",)}
+        _caps = app.jinja_env.globals["nav_caps"]()
+        tx["tiles"] = [t for t in tx["tiles"] if t["label"] not in _tile_feature or any(_caps.get(f) for f in _tile_feature[t["label"]])]
         conn.close()
         return render_template(
             "teacher_dashboard.html", tx=tx, now_local=now_local,
@@ -4888,6 +4893,11 @@ def admin_class_subjects():
         try:
             conn.execute("INSERT INTO class_subjects (class_id, subject_id, teacher_id) VALUES (?,?,?)", (class_id, subject_id, teacher_id))
             conn.commit()
+            try:    # V155: assignments drive access, so creating one is audited like every other permission change
+                log_audit(conn, session["role"], session.get("name"), "class_subject_assigned",
+                          f"class {class_id} / subject {subject_id}: teacher set to {teacher_id or '(none)'}", school_id=school_id, class_id=class_id)
+            except Exception:
+                app.logger.exception("audit failed")
             flash("Subject assigned to class/arm successfully.", "success")
         except sqlite3.IntegrityError:
             conn.rollback()
@@ -4960,6 +4970,12 @@ def delete_class_subject(cs_id):
         (cs_id, current_school_id()),
     )
     conn.commit()
+    try:        # V155: removing an assignment removes the teacher's access, so it is audited
+        log_audit(conn, session["role"], session.get("name"), "class_subject_removed",
+                  f"class {cs_scope['class_id']} / subject {cs_scope['subject_id']} (was teacher {cs_scope['teacher_id'] or '(none)'})",
+                  school_id=current_school_id(), class_id=cs_scope["class_id"])
+    except Exception:
+        app.logger.exception("audit failed")
     conn.close()
     flash("Assignment removed.", "success")
     return redirect(url_for("admin_class_subjects"))
@@ -7504,22 +7520,29 @@ def my_class_edit_student(class_id, student_id):
 
 # ---------- score entry (teacher) ----------
 
-SCORE_SORT_MODES = ("default", "az", "za")
+SCORE_SORT_MODES = ("default", "fn_az", "fn_za", "sn_az", "sn_za")
+_SCORE_SORT_ALIASES = {"az": "sn_az", "za": "sn_za"}          # V155 first version: plain A-Z / Z-A meant Surname
 
 
 def score_sort_mode(raw):
     """V155: the Score Entry order the person asked for. Anything unknown means the school's normal register order."""
     raw = (raw or "").strip().lower()
+    raw = _SCORE_SORT_ALIASES.get(raw, raw)
     return raw if raw in SCORE_SORT_MODES else "default"
 
 
 def sort_students_for_scores(students, mode):
-    """V155: A-Z / Z-A by the name shown on screen (Surname Firstname Othername), case- and accent-insensitive; ties keep register order."""
+    """V155: sort by First Name or Surname, A-Z or Z-A, case-insensitively; ties fall back to the other name, then register order.
+    This only reorders the list that is DISPLAYED: no student record and no saved score is touched."""
     mode = score_sort_mode(mode)
     rows = list(students)
     if mode == "default":
         return rows
-    return sorted(rows, key=lambda r: student_full_name(r).casefold(), reverse=(mode == "za"))
+    first = mode.startswith("fn")
+    def key(r):
+        f, l, o = (r["first_name"] or "").casefold(), (r["last_name"] or "").casefold(), (r["other_names"] or "").casefold()
+        return (f, l, o) if first else (l, f, o)
+    return sorted(rows, key=key, reverse=mode.endswith("za"))
 
 
 def _score_boot(class_row, subject_row, config, students, existing, grade_bands, lock, sort_mode="default"):
@@ -7531,7 +7554,7 @@ def _score_boot(class_row, subject_row, config, students, existing, grade_bands,
     rows = []
     for st in students:
         ex = existing.get(st["id"])
-        rec = {"id": st["id"], "adm": st["admission_no"], "name": student_full_name(st), "has_row": ex is not None,
+        rec = {"id": st["id"], "adm": st["admission_no"], "name": student_full_name(st), "fn": (st["first_name"] or ""), "sn": (st["last_name"] or ""), "has_row": ex is not None,
                "v": ((ex["updated_at"] if "updated_at" in ex.keys() else "") or "") if ex is not None else ""}
         for f in fields:
             rec[f["key"]] = (ex[f["key"]] if ex is not None else None)
@@ -8916,9 +8939,16 @@ def result(student_id):
             "SELECT * FROM skill_traits WHERE school_id=? AND category=? AND COALESCE(is_active,1)=1 ORDER BY sort_order, name", (current_school_id(), d["domain_key"]))]
         if items:
             rating_groups.append({"label": d["label"], "items": items})
+    nav_prev = nav_next = None; nav_pos = nav_total = 0
+    try:
+        if class_row_for_flags:
+            nav_prev, nav_next, nav_pos, nav_total = result_neighbours(conn, class_row_for_flags["id"], term, student_id)
+    except Exception:
+        app.logger.exception("Result navigation unavailable")
     conn.close()
     return render_template(
         "result.html", term=term, all_traits=all_traits, student_full_name=student_full_name,
+        nav_prev=nav_prev, nav_next=nav_next, nav_pos=nav_pos, nav_total=nav_total,
         all_terms=all_terms, rating_groups=rating_groups, can_teacher_comment=can_teacher_comment_flag,
         can_principal_comment=can_edit_principal_comment(), **data
     )
@@ -9497,6 +9527,26 @@ def result_extra(student_id):
     return redirect(url_for("result", student_id=student_id, term_id=term_id))
 
 
+def class_result_students(conn, class_id, term):
+    """V155: the students of a class for a term in THE class order used by the class results list (surname, then first name, then id so the
+    order is stable). The Previous / Next buttons on a student's result walk this exact list, so they can never disagree with it."""
+    return conn.execute(
+        "SELECT s.* FROM students s "
+        "LEFT JOIN enrollments e ON e.student_id = s.id AND e.session_id = ? "
+        "WHERE COALESCE(e.class_id, s.class_id) = ? AND s.is_active=1 ORDER BY s.last_name, s.first_name, s.id",
+        (term["session_id"], class_id),
+    ).fetchall()
+
+
+def result_neighbours(conn, class_id, term, student_id):
+    """V155: (previous_id, next_id, position, total) for a student inside their class's result order; ids are None at either end."""
+    ids = [r["id"] for r in class_result_students(conn, class_id, term)]
+    if student_id not in ids:
+        return None, None, 0, len(ids)
+    i = ids.index(student_id)
+    return (ids[i - 1] if i > 0 else None), (ids[i + 1] if i + 1 < len(ids) else None), i + 1, len(ids)
+
+
 @app.route("/class/<int:class_id>/results")
 @login_required()
 def class_results_list(class_id):
@@ -9510,12 +9560,7 @@ def class_results_list(class_id):
         conn.close()
         flash("No term set yet.", "error")
         return redirect(url_for("dashboard"))
-    students = conn.execute(
-        "SELECT s.* FROM students s "
-        "LEFT JOIN enrollments e ON e.student_id = s.id AND e.session_id = ? "
-        "WHERE COALESCE(e.class_id, s.class_id) = ? AND s.is_active=1 ORDER BY s.last_name",
-        (term["session_id"], class_id),
-    ).fetchall()
+    students = class_result_students(conn, class_id, term)
     class_row = conn.execute("SELECT * FROM classes WHERE id=?", (class_id,)).fetchone()
     all_terms = all_terms_for_school(conn)
     # V103: show where this class's result stands (and who submitted it) so a reviewer who just clicked "Start review"
@@ -13134,6 +13179,15 @@ _offline_sync.init_offline_sync(app, login_required=login_required, current_term
 # ---------- V154: online-user monitoring ----------
 from presence_routes import register_presence
 register_presence(app, dict(get_db=get_db, INSTANCE_DIR=INSTANCE_DIR, login_required=login_required))
+
+# V155: ONE central access policy (menus + route gate + staff access summary). Registered LAST so its before_request runs after the others.
+import v63_core as _acc_core
+from access import register_access
+register_access(app, dict(
+    get_db=get_db, security_event=security_event, current_school_id=current_school_id, login_required=login_required, log_audit=log_audit,
+    teacher_assigned_classes=teacher_assigned_classes, canonical_rbac_role=canonical_rbac_role, active_role_assignments=active_role_assignments,
+    SENIOR_RBAC_ROLES=SENIOR_RBAC_ROLES, can_view_all_results=can_view_all_results, has_workflow_permission=_acc_core.has_workflow_permission,
+    WORKFLOW_PERMISSIONS=tuple(_acc_core.PERMISSIONS)))
 
 
 if __name__ == "__main__":
