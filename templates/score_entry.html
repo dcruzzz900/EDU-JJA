@@ -2,7 +2,7 @@
 {% block title %}Score Entry{% endblock %}
 {% block content %}
 {% macro sort_bar() %}<nav class="no-print score-sort" aria-label="Sort students" style="display:flex;gap:.4rem;align-items:center;flex-wrap:wrap;margin:.25rem 0 .75rem"><span class="muted" style="font-size:.85rem">Sort students:</span>
-{% for key, label in [('default','Register order'),('az','A–Z'),('za','Z–A')] %}<a class="btn btn-sm{% if sort_mode == key %} btn-primary{% endif %}" data-sort="{{ key }}" href="{{ url_for('score_entry', class_id=class_row.id, subject_id=subject_row.id, sort=(key if key != 'default' else None)) }}"{% if sort_mode == key %} aria-current="true"{% endif %}>{{ label }}</a>{% endfor %}</nav>{% endmacro %}
+{% for key, label in [('default','Register order'),('fn_az','First name A–Z'),('fn_za','First name Z–A'),('sn_az','Surname A–Z'),('sn_za','Surname Z–A')] %}<a class="btn btn-sm{% if sort_mode == key %} btn-primary{% endif %}" data-sort="{{ key }}" href="{{ url_for('score_entry', class_id=class_row.id, subject_id=subject_row.id, sort=(key if key != 'default' else None)) }}"{% if sort_mode == key %} aria-current="true"{% endif %}>{{ label }}</a>{% endfor %}</nav>{% endmacro %}
 <h1>Score Entry</h1>
 <p class="badge">{{ class_row.name }} — {{ subject_row.name }} — {{ term.session_name }} {{ term.name }}</p>
 <p style="font-size:0.85rem; color:#666;">

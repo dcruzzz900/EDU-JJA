@@ -8,6 +8,12 @@
     <div><div class="eyebrow">ACADEMIC RECORD</div><h1>Terminal Result</h1><p>{{ term.session_name }} · {{ term.name }} · {{ class_row.name }}</p></div>
     <div class="action-row no-print"><a class="btn btn-secondary" href="{{ url_for('classes_list') }}">← Results</a>{% if (not pub_state or pub_state.published) and result_downloads_allowed() %}<a class="btn btn-primary" href="{{ url_for('result_pdf', student_id=student.id, term_id=term.id) }}">Download PDF</a><a class="btn btn-gold" href="{{ url_for('result_print', student_id=student.id, term_id=term.id, auto=1) }}" target="_blank" rel="noopener">Print</a>{% elif pub_state and not pub_state.published %}<span class="badge" title="Printing and download unlock after official publication">{{ pub_state.label }} — preview only</span>{% endif %}</div>
   </div>
+  {% if nav_total and nav_total > 1 %}<nav class="result-nav no-print" aria-label="Move between students in this class" data-result-nav data-prev="{{ url_for('result', student_id=nav_prev, term_id=term.id) if nav_prev else '' }}" data-next="{{ url_for('result', student_id=nav_next, term_id=term.id) if nav_next else '' }}">
+    {% if nav_prev %}<a class="btn btn-secondary" rel="prev" href="{{ url_for('result', student_id=nav_prev, term_id=term.id) }}">&larr; Previous</a>{% else %}<span class="btn btn-secondary is-disabled" aria-disabled="true">&larr; Previous</span>{% endif %}
+    <span class="result-nav-pos" aria-live="polite">Student {{ nav_pos }} of {{ nav_total }}</span>
+    {% if nav_next %}<a class="btn btn-secondary" rel="next" href="{{ url_for('result', student_id=nav_next, term_id=term.id) }}">Next &rarr;</a>{% else %}<span class="btn btn-secondary is-disabled" aria-disabled="true">Next &rarr;</span>{% endif %}
+  </nav>
+  <script src="{{ url_for('static', filename='js/result-nav.js') }}" defer></script>{% endif %}
   <div class="result-hero card">
     <div class="student-identity">
       <div class="student-avatar">{{ (student_full_name(student) or 'S')[0]|upper }}</div>

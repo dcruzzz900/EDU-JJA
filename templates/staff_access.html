@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block title %}Staff access summary{% endblock %}
+{% block content %}
+<div class="page-heading"><div><div class="eyebrow">SECURITY</div><h1>Staff access summary</h1><p>What each staff member can open right now. It follows their class and subject assignments and the permissions you grant, and updates instantly when you change them.</p></div>
+<div class="action-row"><a class="btn btn-secondary" href="{{ url_for('result_permissions') }}">Permissions</a></div></div>
+<div class="card"><div class="table-responsive"><table class="table">
+<thead><tr><th>Staff</th><th>Role</th><th>Assigned classes</th><th>Can use</th></tr></thead><tbody>
+{% for r in rows %}<tr><td><b>{{ r.u.name }}</b><br><small class="muted">{{ r.u.username }}</small></td><td>{{ r.u.rbac_role or r.u.position or r.u.role }}</td>
+<td>{% for c in r.assigned %}<div>{{ c.name }}{% if c.is_form %} <span class="badge">Class Teacher</span>{% endif %}{% if c.subjects %}<br><small class="muted">{{ c.subjects|map(attribute='name')|join(', ') }}</small>{% endif %}</div>{% else %}<span class="muted">None assigned</span>{% endfor %}</td>
+<td>{% if r.none %}<span class="muted">Only the dashboard, notifications and own profile</span>{% else %}{{ r.caps|join(' · ') }}{% endif %}</td></tr>
+{% else %}<tr><td colspan="4" class="muted">No staff yet.</td></tr>{% endfor %}
+</tbody></table></div></div>
+{% endblock %}

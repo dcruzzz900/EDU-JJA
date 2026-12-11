@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block title %}Access not available{% endblock %}
+{% block content %}
+<div class="card" style="max-width:640px;margin:2rem auto;padding:1.5rem" role="alert">
+  <h1 style="font-size:1.4rem;margin-top:0">This part of the system isn't available to your account</h1>
+  <p>{{ feature_label }} is not part of your current assignments or permissions.</p>
+  <p class="muted">If you should have it, ask your School Admin to assign you to a class or subject, or to grant the permission. It will work on your next page view &mdash; you do not need a new account.</p>
+  <a class="btn btn-primary" href="{{ url_for('dashboard') }}">Back to dashboard</a>
+</div>
+{% endblock %}

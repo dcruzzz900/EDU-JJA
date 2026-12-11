@@ -4,7 +4,6 @@
 <div class="ad ad-teacher">
   {% set _nm %}{% set _p = (session.get('name') or '').split() %}{% if _p and _p|length > 1 and _p[0].rstrip('.')|lower in ['mr','mrs','ms','miss','dr','prof','engr','chief','sir','madam','pastor','rev'] %}{{ _p[0] }} {{ _p[-1] }}{% else %}{{ _p[0] if _p else 'Teacher' }}{% endif %}{% endset %}
   {% if _kind == 'teacher' %}{{ v106_banner('teacher', _nm|trim, (position_label ~ ' · ' if position_label else '') ~ ((term.session_name ~ ' · ' ~ term.name ~ ' — ') if term else '') ~ 'your teaching overview.') }}{% else %}{{ v106_banner(_kind) }}{% endif %}
-  <div id="dashFilters" data-config='{{ filter_cfg|tojson }}'></div>
   {% if my_roles %}<div class="roles-row card"><div class="roles-chips"><b>My roles:</b>{% for r in my_roles %}<span class="badge badge-blue">{{ r }}</span>{% endfor %}</div><a class="btn btn-primary btn-sm" href="{{ url_for('ai_command_center') }}">✦ AI Assistant</a></div>{% endif %}
 
   <div class="kpi-row">
@@ -35,7 +34,7 @@
     <div data-slot="gender">{% if gender_stats and (gender_stats.boys or gender_stats.girls) %}{{ gender_panel(gender_stats, 'Your classes') }}{% else %}<article class="ad-panel"><header><h2><span class="ni">⚥</span> Gender Distribution</h2></header><p style="padding:16px;color:var(--mut);font-size:.85rem">No gender data recorded yet.</p></article>{% endif %}</div>
     <!-- Attendance Trend: same selectable chart as the admin dashboard, scoped to the classes you can see -->
     <article class="ad-panel" id="attendance-trend">
-      <header><h2><span class="ni">📅</span> Attendance Trend</h2><a href="{{ url_for('student_attendance_hub') }}">Details →</a></header>
+      <header><h2><span class="ni">📅</span> Attendance Trend</h2>{% if nav.student_attendance %}<a href="{{ url_for('student_attendance_hub') }}">Details →</a>{% endif %}</header>
       <div class="ch-controls"><div class="seg" role="group" aria-label="Period">
         <button type="button" data-att-range="this_week" aria-pressed="true">This week</button>
         <button type="button" data-att-range="last_week" aria-pressed="false">Last week</button>
