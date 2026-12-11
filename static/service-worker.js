@@ -42,7 +42,7 @@ const SHELL = [
   '/static/js/shell-ui.js', '/static/js/modern-shell.js', '/static/js/theme-toggle.js', '/static/js/top-search.js',
   '/static/js/floating-settings.js', '/static/js/student-more.js', '/static/js/password-toggle.js', '/static/js/table-filter.js',
   '/static/js/react-ui/lib.js', '/static/js/react-ui/forms.js', '/static/js/react-ui/score-entry.js',
-  '/static/css/platform-nav.css', '/static/css/v154.css', '/static/js/platform-nav.js', '/static/js/presence.js'
+  '/static/css/platform-nav.css', '/static/css/v154.css', '/static/css/v155-theme.css', '/static/js/result-nav.js', '/static/js/platform-nav.js', '/static/js/presence.js'
 ];
 // Third-party files are fetched in the background (never awaited), so a slow or blocked CDN cannot delay installation.
 const EXTERNAL = [
