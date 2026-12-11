@@ -1,6 +1,6 @@
 (function(){
-  /* Time-based greeting in the person's OWN (device-local) time. Buckets match greeting.py: Morning 05-11, Afternoon 12-16, Evening 17-20,
-     Night 21-04. Works offline (no network). Refreshes every minute so a page left open across noon / evening changes by itself. */
+  /* Time-based greeting in the person's OWN (device-local) time. Bands match greeting.py: Morning 05-11, Afternoon 12-16, Evening 17-20, Night 21-04.
+     Works offline (no network). Refreshes every minute so a page left open across noon / evening changes by itself. */
   function greetingFor(h){return h>=5&&h<12?'Good Morning':(h>=12&&h<17?'Good Afternoon':(h>=17&&h<21?'Good Evening':'Good Night'));}
   window.shGreetingFor=greetingFor;
   function greet(){
