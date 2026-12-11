@@ -92,11 +92,13 @@ PERMISSIONS = {
     "result.reopen": "Reopen / unpublish published results",
 }
 
-# V154/V155: explicit, revocable grants kept in the same table but deliberately NOT part of PERMISSIONS (those drive the publication
-# workflow; adding keys there would widen workflow access). result.download: download / print results, broadsheets and reports (any staff).
-# student.edit_admission_no: an assigned Class Teacher may change admission numbers of THEIR OWN class in My Class Register.
+# V154: an explicit, revocable grant for KEY OFFICE HOLDERS (not teachers) to download / print results, broadsheets and result reports.
+# Deliberately NOT part of PERMISSIONS: those drive the publication workflow, and adding a key there would widen workflow access.
 DOWNLOAD_PERMISSIONS = {"result.download": "Download / print results, broadsheets and result reports"}
-REGISTER_PERMISSIONS = {"student.edit_admission_no": "Edit admission numbers in My Class Register (assigned Class Teachers)"}
+
+# V155: an explicit, revocable grant (School Admin only) that lets an assigned CLASS TEACHER correct student Admission / Register Nos. in
+# My Class Register. Same table as the other grants (no migration). Not part of PERMISSIONS, so it never widens workflow access.
+REGISTER_PERMISSIONS = {"register.edit_admission_no": "Edit Admission / Register Nos. in My Class Register (Class Teachers)"}
 
 # action -> (allowed from, new status, permission(s) that authorise it; None = submit rule, reason mandatory?)
 TRANSITIONS = {

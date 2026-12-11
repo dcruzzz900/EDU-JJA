@@ -107,6 +107,24 @@ def _empty():
     return {g: 0 for g in GROUPS}
 
 
+GROUP_LABELS = {"admin": "Admin", "staff": "Staff", "student": "Student", "parent": "Parent", "platform": "Super Admin"}
+GROUP_ORDER = {"platform": 0, "admin": 1, "staff": 2, "student": 3, "parent": 4}
+PEOPLE_LIMIT = 300                      # the list is a glance, not a report: never ship thousands of rows to a phone
+
+
+def _people(rows, school_names=None):
+    """V155: the individual people behind the counter, sorted Admin -> Staff -> Student -> Parent, then by name. ``school_names``
+    ({id: name}) is passed ONLY for the Super Admin's platform-wide list; a School Admin's list never carries other schools."""
+    out = []
+    for r in rows:
+        item = {"name": r["display"] or GROUP_LABELS.get(r["grp"], "User"), "group": r["grp"], "label": GROUP_LABELS.get(r["grp"], "User")}
+        if school_names is not None:
+            item["school"] = "Platform" if r["grp"] == "platform" else school_names.get(int(r["school_id"]), "")
+        out.append(item)
+    out.sort(key=lambda u: (GROUP_ORDER.get(u["group"], 9), (u.get("school") or "").lower(), u["name"].lower()))
+    return out[:PEOPLE_LIMIT]
+
+
 def school_summary(store, school_id, now=None, timeout=None, names=True):
     """Online users of ONE school (staff names listed for the School Admin; students and parents are counted only)."""
     rows = store.online(now, timeout, school_id=school_id)
@@ -117,30 +135,26 @@ def school_summary(store, school_id, now=None, timeout=None, names=True):
                    key=lambda u: (u["group"], u["name"].lower())) if names else []
     return {"scope": "school", "school_id": int(school_id), "total": len(rows), "admins": counts["admin"], "staff": counts["staff"],
             "students": counts["student"], "parents": counts["parent"], "users": users,
+            "people": _people(rows) if names else [],
             "timeout": timeout or timeout_seconds(), "as_of": int(now if now is not None else time.time())}
 
 
 def platform_summary(store, schools, now=None, timeout=None):
-    """Every school (zero-filled) plus platform admins. ``schools`` = [(id, name), ...] supplied by the caller.
-    Staff names are listed per school (so the Super Admin can see who is online); students and parents are only counted."""
+    """Every school (zero-filled) plus platform admins. ``schools`` = [(id, name), ...] supplied by the caller."""
     rows = store.online(now, timeout)
     per = {int(sid): _empty() for sid, _ in schools}
-    names = {int(sid): [] for sid, _ in schools}
-    platform_names = []
+    platform_admins = 0
     for r in rows:
         if r["grp"] == "platform":
-            platform_names.append(r["display"] or "Super Admin")
+            platform_admins += 1
         elif r["school_id"] in per:
             per[r["school_id"]][r["grp"]] += 1
-            if r["grp"] in ("admin", "staff"):
-                names[r["school_id"]].append({"name": r["display"] or "Staff", "group": r["grp"]})
     out = []
     for sid, name in schools:
         c = per[int(sid)]
-        users = sorted(names[int(sid)], key=lambda u: (u["group"], u["name"].lower()))
         out.append({"id": int(sid), "name": name, "total": sum(c.values()), "admins": c["admin"], "staff": c["staff"],
-                    "students": c["student"], "parents": c["parent"], "users": users})
+                    "students": c["student"], "parents": c["parent"]})
     out.sort(key=lambda s: (-s["total"], (s["name"] or "").lower()))
-    return {"scope": "platform", "total": sum(s["total"] for s in out) + len(platform_names), "platform_admins": len(platform_names),
-            "platform_admin_names": sorted(platform_names, key=str.lower),
-            "schools": out, "timeout": timeout or timeout_seconds(), "as_of": int(now if now is not None else time.time())}
+    names = {int(sid): name for sid, name in schools}
+    return {"scope": "platform", "total": sum(s["total"] for s in out) + platform_admins, "platform_admins": platform_admins,
+            "schools": out, "people": _people([r for r in rows if r["grp"] == "platform" or r["school_id"] in per], names), "timeout": timeout or timeout_seconds(), "as_of": int(now if now is not None else time.time())}

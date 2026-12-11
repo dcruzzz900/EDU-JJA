@@ -468,40 +468,37 @@ def register_v63(app, h):
         seed_admin_permissions(conn, school_id)
         staff = conn.execute("SELECT id,name,username,role,rbac_role FROM users WHERE school_id=? AND COALESCE(is_active,1)=1 ORDER BY name", (school_id,)).fetchall()
         all_perms = {**core.PERMISSIONS, **core.DOWNLOAD_PERMISSIONS, **core.REGISTER_PERMISSIONS}
+        class_teacher_ids = {r["form_teacher_id"] for r in conn.execute(
+            "SELECT DISTINCT form_teacher_id FROM classes WHERE school_id=? AND form_teacher_id IS NOT NULL", (school_id,)).fetchall()}
 
-        def lock_for(u, perm):
-            """'always' = needs no grant; 'never' = cannot hold it; '' = tick it. (V155: teachers CAN be granted downloads.)"""
-            if perm in core.DOWNLOAD_PERMISSIONS:
-                if u["role"] == "admin":
-                    return "always"
-                held, position = h["user_roles_and_position"](conn, u["id"], school_id)
-                if position in h["DOWNLOAD_LEADERSHIP_POSITIONS"] or (held & h["DOWNLOAD_LEADERSHIP_ROLES"]):
-                    return "always"
-            if perm in core.REGISTER_PERMISSIONS:
-                if u["role"] in ("admin", "sub_admin"):
-                    return "always"
-                if not h["user_is_assigned_class_teacher"](conn, u["id"]):
-                    return "never"                         # only the class's assigned Class Teacher can edit its admission numbers
+        def download_locked(u):
+            """V154: School Admin / Principal / Vice Principal always may download (nothing to tick); plain teachers never may (cannot be ticked)."""
+            if u["role"] == "admin":
+                return "always"
+            held, position = h["user_roles_and_position"](conn, u["id"], school_id)
+            if position in h["DOWNLOAD_LEADERSHIP_POSITIONS"] or (held & h["DOWNLOAD_LEADERSHIP_ROLES"]):
+                return "always"
+            if u["role"] == "teacher" and position not in h["FULL_ACCESS_POSITIONS"] and held <= h["TEACHING_ONLY_ROLES"]:
+                return "never"
             return ""
-        locks = {(u["id"], p): lock_for(u, p) for u in staff for p in (*core.DOWNLOAD_PERMISSIONS, *core.REGISTER_PERMISSIONS)}
+        locks = {u["id"]: download_locked(u) for u in staff}
         if request.method == "POST":
             tenant = tenant_of(conn, school_id)
             changes = []
             for u in staff:
                 for perm in all_perms:
+                    if perm in core.REGISTER_PERMISSIONS and u["id"] not in class_teacher_ids:
+                        continue                         # no checkbox shown for someone who is not a Class Teacher: leave any stored grant alone
                     want = 1 if request.form.get(f"p_{u['id']}_{perm}") else 0
-                    lk = locks.get((u["id"], perm), "")
-                    if lk == "never":
-                        want = 0                          # cannot hold it, whatever the form says
-                    elif lk == "always":
-                        continue                          # nothing to store
+                    if perm in core.DOWNLOAD_PERMISSIONS and locks[u["id"]] in ("always", "never"):
+                        want = 0 if locks[u["id"]] == "never" else want      # teachers can never hold it; leadership needs no grant
                     cur = conn.execute("SELECT granted FROM result_workflow_permissions WHERE user_id=? AND permission=?", (u["id"], perm)).fetchone()
                     if (cur["granted"] if cur else 0) == want:
                         continue
                     conn.execute("INSERT INTO result_workflow_permissions(school_id,tenant_id,user_id,permission,granted,changed_by,changed_at) VALUES (?,?,?,?,?,?,?) "
                                  "ON CONFLICT(user_id,permission) DO UPDATE SET granted=excluded.granted, changed_by=excluded.changed_by, changed_at=excluded.changed_at",
                                  (school_id, tenant, u["id"], perm, want, session["user_id"], core.server_stamp()))
-                    changes.append(f"{u['name']}: {perm} {'granted' if want else 'revoked'}")
+                    changes.append(f"{u['name']}: {perm} {'granted' if want else 'removed'}")
             if changes:
                 log_audit(conn, session.get("role"), session.get("name"), "result_permissions_changed", "; ".join(changes)[:1500], school_id=school_id)
                 conn.commit()
@@ -512,7 +509,8 @@ def register_v63(app, h):
             "SELECT user_id,permission,granted FROM result_workflow_permissions WHERE school_id=?", (school_id,)).fetchall()}
         conn.close()
         return render_template("result_permissions.html", staff=staff, perms=all_perms, grants=grants, locks=locks,
-                               download_keys=tuple(core.DOWNLOAD_PERMISSIONS), register_keys=tuple(core.REGISTER_PERMISSIONS))
+                               download_keys=tuple(core.DOWNLOAD_PERMISSIONS), register_keys=tuple(core.REGISTER_PERMISSIONS),
+                               class_teacher_ids=class_teacher_ids)
 
     # ================================================================== 4. MULTIPLE STAFF ROLES
     def assignable_staff_roles():
