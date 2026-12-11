@@ -168,18 +168,61 @@ def _now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
+class DatabaseUnusableError(PersistentStorageError):
+    """The database file is invalid, or missing/empty where creating a new one is not allowed."""
+
+
+def database_file_problem(db_path: str) -> str | None:
+    """Why a non-empty file cannot be a usable SQLite database, or None. Reads bytes only and never opens the file with
+    SQLite, because merely opening and closing a damaged database can checkpoint and delete its -wal file."""
+    try:
+        size = os.path.getsize(db_path)
+        with open(db_path, "rb") as fh:
+            head = fh.read(100)
+    except OSError as exc:
+        return f"it cannot be read ({exc})"
+    if len(head) < 100:
+        return f"it is only {size} bytes, shorter than a SQLite header"
+    if head[:16] != b"SQLite format 3\x00":
+        return f"its header is not a SQLite header (first 16 bytes: {head[:16].hex()})"
+    page_size = int.from_bytes(head[16:18], "big")
+    page_size = 65536 if page_size == 1 else page_size
+    if page_size < 512 or page_size & (page_size - 1):
+        return f"its header has an impossible page size ({page_size})"
+    pages = int.from_bytes(head[28:32], "big")
+    pending = any(os.path.exists(db_path + e) and os.path.getsize(db_path + e) for e in ("-wal", "-journal"))
+    if not pending and head[24:28] == head[92:96] and pages * page_size > size:
+        return f"it is truncated ({size} bytes, header expects {pages * page_size})"
+    return None
+
+
+_HELP = ("Nothing was changed. Do not delete school.db or its -wal/-shm/-journal files. Run "
+         "tools/diagnose_sqlite.py and see docs/PERSISTENT_DISK.md.")
+
+
 def assert_safe_to_initialise(data_dir: str, db_path: str, env: Mapping[str, str] | None = None) -> None:
-    """Call before opening/creating the SQLite file. Refuses to create a NEW empty database when the marker proves one
-    existed before (disk swapped, file deleted) unless ALLOW_DB_REINIT=1."""
+    """Call BEFORE sqlite3 touches the file. An invalid database is always refused. Where persistence is required, a
+    missing or empty database is refused too; ALLOW_DB_REINIT=1 permits creating one only if no file is there."""
     env = os.environ if env is None else env
-    if not persistence_required(env):
+    required = persistence_required(env)
+    if os.path.lexists(db_path):
+        if os.path.isfile(db_path) and os.path.getsize(db_path) == 0:
+            if required:
+                raise DatabaseUnusableError(f"{db_path} is empty (0 bytes). {_HELP}")
+            return
+        problem = database_file_problem(db_path) if os.path.isfile(db_path) else "it is not a readable file"
+        if problem:
+            raise DatabaseUnusableError(f"{db_path} is not a usable database: {problem}. {_HELP}")
         return
-    marker = read_marker(data_dir)
-    if marker.get("db_initialised") and not os.path.exists(db_path) and not _truthy(env.get("ALLOW_DB_REINIT")):
-        raise PersistentStorageError(
-            f"{db_path} existed on an earlier run (initialised {marker.get('db_initialised_at')}) but is now missing. "
-            f"Refusing to silently create an empty database. Restore it from /var/data/backups, or set "
-            f"ALLOW_DB_REINIT=1 for one boot if you really want a fresh database."
+    if not required:
+        return
+    leftovers = [db_path + e for e in ("-wal", "-journal") if os.path.exists(db_path + e)]
+    if leftovers:
+        raise DatabaseUnusableError(f"{db_path} is missing but {', '.join(leftovers)} exists. {_HELP}")
+    if not _truthy(env.get("ALLOW_DB_REINIT")):
+        raise DatabaseUnusableError(
+            f"{db_path} is missing. Refusing to silently create an empty database. {_HELP} For a genuinely new installation "
+            f"only, set ALLOW_DB_REINIT=1 for one boot and then remove it."
         )
 
 
