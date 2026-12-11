@@ -42,7 +42,7 @@ const SHELL = [
   '/static/js/shell-ui.js', '/static/js/modern-shell.js', '/static/js/theme-toggle.js', '/static/js/top-search.js',
   '/static/js/floating-settings.js', '/static/js/student-more.js', '/static/js/password-toggle.js', '/static/js/table-filter.js',
   '/static/js/react-ui/lib.js', '/static/js/react-ui/forms.js', '/static/js/react-ui/score-entry.js',
-  '/static/css/platform-nav.css', '/static/css/v154.css', '/static/css/theme-v155.css', '/static/js/platform-nav.js', '/static/js/presence.js'
+  '/static/css/platform-nav.css', '/static/css/v154.css', '/static/js/platform-nav.js', '/static/js/presence.js'
 ];
 // Third-party files are fetched in the background (never awaited), so a slow or blocked CDN cannot delay installation.
 const EXTERNAL = [
@@ -408,8 +408,6 @@ async function sealedFetch(request, kind) {
   }
 }
 
-let lastOfflineMiss = null;                                   // V155: set when an unsaved page was swapped for the saved dashboard
-
 async function handleNavigation(request) {
   const url = new URL(request.url), path = url.pathname + url.search;
   const cacheable = !NEVER_CACHE.test(url.pathname);
@@ -439,16 +437,14 @@ async function handleNavigation(request) {
         if (page) return page;
       }
     }
-    /* V155: a signed-in person who asks for a page that was never saved is NOT shown the "You're offline" dead end: they go to their saved
-       dashboard, and the page tells them why (one-shot notice, read through /__sw/offline-miss). The old page stays only as a last resort
-       (nothing saved yet). */
-    if (user && key && !isLogin && url.pathname !== '/dashboard') {
-      const home = await getPage(user, key, '/dashboard');
-      if (home) { lastOfflineMiss = { path: url.pathname, at: Date.now() }; return Response.redirect(new URL('/dashboard', self.location.origin).href, 302); }
+    /* V155: a signed-in person who opens a page that was never saved is NOT shown a "not available offline" screen: they are taken to their
+       saved dashboard (the page they can always use offline). Only if even that is missing does the sign-in page below appear. */
+    if (user && key) {
+      const dash = await getPage(user, key, '/dashboard');
+      if (dash) return url.pathname === '/dashboard' ? dash : Response.redirect(new URL('/dashboard', self.location.origin).href, 302);
     }
-    // Nobody is signed in on this device (or the person is on the login page itself): show the ONE login page, which signs in offline
-    // when the connection is down. A signed-in person asking for a page that was never saved gets the "not available offline" page.
-    if (isLogin || !(user && key)) { const lg = await loginShell(); if (lg) return lg; }
+    // Nobody is signed in on this device (or nothing at all is saved): show the ONE login page, which signs in offline when the connection is down.
+    { const lg = await loginShell(); if (lg) return lg; }
     const shell = await (await caches.open(STATIC_CACHE)).match('/offline');
     return shell || new Response('You are offline.', { status: 503, headers: { 'Content-Type': 'text/plain' } });
   }
@@ -469,12 +465,6 @@ self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
-  if (url.origin === self.location.origin && url.pathname === '/__sw/offline-miss') {          // V155: one-shot "that page is not saved offline" notice
-    const miss = lastOfflineMiss && Date.now() - lastOfflineMiss.at < 30000 ? lastOfflineMiss.path : null;
-    lastOfflineMiss = null;
-    event.respondWith(new Response(JSON.stringify({ miss: miss }), { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } }));
-    return;
-  }
   if (req.mode === 'navigate') { event.respondWith(handleNavigation(req)); return; }
   if (url.origin === self.location.origin) {
     if (url.pathname === '/offline' || url.pathname === '/manifest.json' || url.pathname.startsWith('/static/')) event.respondWith(staleWhileRevalidate(req));
