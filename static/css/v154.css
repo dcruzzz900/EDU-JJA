@@ -59,3 +59,13 @@ html[data-bs-theme="dark"] .sh-conn[data-state=syncing],html[data-bs-theme="dark
 html[data-bs-theme="dark"] .sh-conn[data-state=syncing]{background:#14284a;border-color:#3b82f6}
 html[data-bs-theme="dark"] .sh-conn[data-state=failed],html[data-bs-theme="dark"] .sh-conn[data-state=failed] .sh-conn-text,html[data-bs-theme="dark"] .sh-conn[data-state=failed] small{color:#fde68a}
 html[data-bs-theme="dark"] .sh-conn[data-state=failed]{background:#3b2a0e;border-color:#f59e0b}
+
+/* V155: a result sheet / class result page carries NO copyright line, and the site footer never prints under one (no duplicates in print) */
+@media print{body:has(.rs-sheet) .site-copyright,body:has(#resultSheetRoot) .site-copyright{display:none!important}}
+
+/* V155: Previous / Next student on a result */
+.result-nav{display:flex;align-items:center;justify-content:space-between;gap:.5rem;flex-wrap:wrap;margin:.25rem 0 .75rem}
+.result-nav .btn{min-height:40px;display:inline-flex;align-items:center}
+.result-nav .is-disabled{opacity:.45;pointer-events:none}
+.result-nav-pos{font-size:.9rem;color:var(--muted,#64748b);font-weight:600}
+@media (max-width:560px){.result-nav .btn{flex:1 1 40%;justify-content:center}.result-nav-pos{order:-1;flex:1 0 100%;text-align:center}}

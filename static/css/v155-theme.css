@@ -1,0 +1,38 @@
+/* V155: the school's chosen theme colours (--theme-primary / --theme-secondary, set from Theme & Branding) now also reach table headers,
+   table borders, card borders, panel headers and page tints, in BOTH light and dark mode. The tint is a small percentage of the brand colour
+   mixed into the mode's own surface, so the surface stays light (or dark) whatever colour the school picks and the mode's text colour
+   always keeps strong contrast. Loaded last, so it wins over the older stylesheets. */
+:root{
+  --v155-th-bg:color-mix(in srgb,var(--theme-primary,#1f6feb) 13%,var(--card,var(--surface,#fff)));
+  --v155-th-text:var(--ink,var(--text,#172033));
+  --v155-border:color-mix(in srgb,var(--theme-primary,#1f6feb) 22%,var(--border,#dfe6ef));
+  --v155-row-alt:color-mix(in srgb,var(--theme-primary,#1f6feb) 4%,var(--card,var(--surface,#fff)));
+  --v155-row-hover:color-mix(in srgb,var(--theme-primary,#1f6feb) 9%,var(--card,var(--surface,#fff)));
+  --v155-page-tint:color-mix(in srgb,var(--theme-primary,#1f6feb) 3%,var(--bg,#f5f8fc));
+}
+html[data-bs-theme="dark"]{
+  --v155-th-bg:color-mix(in srgb,var(--theme-primary,#1f6feb) 24%,var(--card,var(--surface,#182235)));
+  --v155-border:color-mix(in srgb,var(--theme-primary,#1f6feb) 28%,var(--border,#334155));
+  --v155-row-alt:color-mix(in srgb,var(--theme-primary,#1f6feb) 6%,var(--card,var(--surface,#182235)));
+  --v155-row-hover:color-mix(in srgb,var(--theme-primary,#1f6feb) 14%,var(--card,var(--surface,#182235)));
+  --v155-page-tint:color-mix(in srgb,var(--theme-primary,#1f6feb) 5%,var(--bg,#0B1120));
+}
+html[data-bs-theme] body{background-color:var(--v155-page-tint)}
+html[data-bs-theme] table:not([class*="rs-"]):not(.rs-sheet table) thead th,
+html[data-bs-theme] .table thead th,html[data-bs-theme] .data-table thead th,html[data-bs-theme] table.table > thead > tr > th{background:var(--v155-th-bg)!important;color:var(--v155-th-text)!important;border-color:var(--v155-border)!important}
+html[data-bs-theme] .table > :not(caption) > * > *,html[data-bs-theme] table:not(.rs-sheet table) td,html[data-bs-theme] table:not(.rs-sheet table) th{border-color:var(--v155-border)}
+html[data-bs-theme] .table-striped > tbody > tr:nth-of-type(even) > *{background-color:var(--v155-row-alt);color:var(--ink,var(--text,inherit))}
+html[data-bs-theme] .table-hover > tbody > tr:hover > *,html[data-bs-theme] table:not(.rs-sheet table) tbody tr:hover > td{background-color:var(--v155-row-hover)}
+html[data-bs-theme] .card,html[data-bs-theme] .ad-panel,html[data-bs-theme] .panel,html[data-bs-theme] .kpi-mini{border-color:var(--v155-border)}
+html[data-bs-theme] .form-control,html[data-bs-theme] .form-select,html[data-bs-theme] input:not([type=checkbox]):not([type=radio]):not([type=range]),html[data-bs-theme] select,html[data-bs-theme] textarea{border-color:var(--v155-border)}
+html[data-bs-theme] hr{border-color:var(--v155-border)}
+@media print{html[data-bs-theme] body{background:#fff!important}html[data-bs-theme] table thead th{background:#eef2f7!important;color:#111!important}}
+
+/* V155: the header must never clip on the narrowest phones (320px) now that the online counter sits in it:
+   tighter gaps, a slightly smaller counter / avatar, and the role chip (already shown in the sidebar and profile) steps aside. */
+@media (max-width:400px){
+  .topbar .topbar-actions,.topbar .top-actions{gap:5px!important}
+  .online-bubble{width:30px;height:30px;min-width:30px;font-size:.72rem}
+  .topbar .top-avatar{width:36px!important;height:36px!important}
+  .topbar .top-role-chip,.topbar .role-chip{display:none!important}
+}
