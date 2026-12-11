@@ -21,8 +21,7 @@
   function num(v) { var n = parseFloat(v); return isNaN(n) ? 0 : n; }
   function round2(n) { return Math.round(n * 100) / 100; }
   function fmt(n) { return String(round2(n)); }
-  var NAME_CMP = (function () { try { var c = new Intl.Collator(undefined, { sensitivity: "base", numeric: true }); return function (a, b) { return c.compare(a, b); }; } catch (e) { return function (a, b) { a = a.toLowerCase(); b = b.toLowerCase(); return a < b ? -1 : (a > b ? 1 : 0); }; } })();
-function clean(raw) { raw = String(raw).replace(/,/g, "."); var m = raw.match(/^\d*\.?\d{0,2}/); return m ? m[0] : ""; }
+  function clean(raw) { raw = String(raw).replace(/,/g, "."); var m = raw.match(/^\d*\.?\d{0,2}/); return m ? m[0] : ""; }
   function fieldError(f, v) {
     v = String(v).trim(); if (v === "") return "";
     var n = Number(v); if (!isFinite(n) || n < 0) return "Enter a number from 0 to " + f.max;
@@ -106,11 +105,7 @@ function clean(raw) { raw = String(raw).replace(/,/g, "."); var m = raw.match(/^
     var s1 = useState(""), query = s1[0], setQuery = s1[1];
     var s2 = useState(""), reason = s2[0], setReason = s2[1];
     var s3 = useState(false), bulk = s3[0], setBulk = s3[1];
-    /* V155: display-only student order. Rows stay keyed by student id, so re-ordering can never move a score to another student.
-       "adm" = the server's order (Admission No.), "az" / "za" = by the name shown. Not stored anywhere (the app keeps no browser storage
-       besides the theme), so each visit starts in the default order. */
-    var s4 = useState("adm"), sortMode = s4[0], setSortMode = s4[1];
-    function changeSort(v) { setSortMode(v); }
+    var s4 = useState(boot.sort === "az" || boot.sort === "za" ? boot.sort : "default"), sortMode = s4[0], setSortMode = s4[1];
     var stRef = useRef(st); stRef.current = st; var reasonRef = useRef(reason); reasonRef.current = reason;
     var inflight = useRef({});
 
@@ -158,11 +153,12 @@ function clean(raw) { raw = String(raw).replace(/,/g, "."); var m = raw.match(/^
 
     var q = query.trim().toLowerCase();
     var visible = st.order.filter(function (id) { var r = st.rows[id]; return !q || (r.adm + " " + r.name).toLowerCase().indexOf(q) !== -1; });
-    if (sortMode === "az" || sortMode === "za") {
-      var dir = sortMode === "az" ? 1 : -1;
-      visible = visible.slice().sort(function (x, y) {
-        var rx = st.rows[x], ry = st.rows[y];
-        return dir * NAME_CMP(rx.name || "", ry.name || "") || NAME_CMP(String(rx.adm || ""), String(ry.adm || "")) || (x - y);
+    /* V155: A-Z / Z-A is a view only: row ids, unsaved edits and statuses are untouched, so nothing is lost by re-sorting. */
+    if (sortMode !== "default") {
+      var dir = sortMode === "za" ? -1 : 1, pos = {}; st.order.forEach(function (id, i) { pos[id] = i; });
+      visible = visible.slice().sort(function (a, b) {
+        var x = st.rows[a].name.toLowerCase(), y = st.rows[b].name.toLowerCase();
+        return x < y ? -dir : (x > y ? dir : pos[a] - pos[b]);
       });
     }
     var entered = st.order.filter(function (id) { var r = st.rows[id]; return r.total !== null || FIELDS.some(function (f) { return String(r.vals[f.key]).trim() !== ""; }); });
@@ -173,12 +169,12 @@ function clean(raw) { raw = String(raw).replace(/,/g, "."); var m = raw.match(/^
       st.locked && h("div", { className: "alert alert-warning", role: "alert" }, h("b", null, "Scores are locked. "), "This class's result is “" + st.lockLabel + "”, so scores cannot be changed here."),
       h("div", { className: "card p-3 mb-3" },
         h("div", { className: "row g-3 align-items-end" },
+          h("div", { className: "col-12 col-md-3" }, h("label", { className: "form-label mb-1", htmlFor: "seSort" }, "Sort students"),
+            h("select", { id: "seSort", className: "form-select", value: sortMode, onChange: function (e) { setSortMode(e.target.value); try { var u = new URL(location.href); if (e.target.value === "default") u.searchParams.delete("sort"); else u.searchParams.set("sort", e.target.value); history.replaceState(null, "", u); } catch (x) { /* ignore */ } } },
+              h("option", { value: "default" }, "Register order"), h("option", { value: "az" }, "A–Z (name)"), h("option", { value: "za" }, "Z–A (name)"))),
           h("div", { className: "col-12 col-md-4" }, h("label", { className: "form-label mb-1", htmlFor: "seSearch" }, "Search students"),
             h("input", { id: "seSearch", type: "search", className: "form-control", placeholder: "Type a name or Admission No. / Register No.", autoComplete: "off", value: query, onChange: function (e) { setQuery(e.target.value); } })),
-          h("div", { className: "col-6 col-md-3" }, h("label", { className: "form-label mb-1", htmlFor: "seSort" }, "Sort students"),
-            h("select", { id: "seSort", className: "form-select", value: sortMode, "data-score-sort": "1", onChange: function (e) { changeSort(e.target.value); } },
-              h("option", { value: "adm" }, "Admission No. (default)"), h("option", { value: "az" }, "Name A\u2013Z"), h("option", { value: "za" }, "Name Z\u2013A"))),
-          h("div", { className: "col-12 col-md-5" }, h("label", { className: "form-label mb-1", htmlFor: "seReason" }, "Reason for change ", h("span", { className: "muted" }, "(required once results are published)")),
+          h("div", { className: "col-12 col-md-7" }, h("label", { className: "form-label mb-1", htmlFor: "seReason" }, "Reason for change ", h("span", { className: "muted" }, "(required once results are published)")),
             h("input", { id: "seReason", type: "text", maxLength: 300, className: "form-control" + (st.needReason && !reason.trim() ? " is-invalid" : ""), placeholder: "e.g. Score correction", value: reason, onChange: function (e) { setReason(e.target.value); } })))),
       h("div", { className: "d-flex flex-wrap gap-2 align-items-center mb-2 score-summary" },
         h("span", { className: "badge bg-body-secondary text-body border" }, "Entered " + entered.length + " / " + st.order.length),
