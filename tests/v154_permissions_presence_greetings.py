@@ -14,7 +14,7 @@ def check(n, c, extra=""):
     if not c: bad.append(n)
 
 # ------------------------------------------------------------------ pure units: greetings
-check("greeting buckets (V155: Morning 5-11, Afternoon 12-16, Evening 17-20, Night 21-4)", [G.greeting_for_hour(h) for h in (0, 4, 5, 11, 12, 16, 17, 20, 21, 23)] ==
+check("greeting bands (V155)", [G.greeting_for_hour(h) for h in (0, 4, 5, 11, 12, 16, 17, 20, 21, 23)] ==
       ["Good Night", "Good Night", "Good Morning", "Good Morning", "Good Afternoon", "Good Afternoon", "Good Evening", "Good Evening", "Good Night", "Good Night"])
 check("first name skips titles / takes first given name",
       (G.first_name("Mrs Magdaline Boniface"), G.first_name("Mr. James Augustine Enemona"), G.first_name("Augustine"), G.first_name("  "), G.first_name("Dr", "X"))
@@ -93,9 +93,9 @@ tok = csrf(ADM, "/admin/result-permissions")
 r = ADM.post("/admin/result-permissions", data={"csrf_token": tok, f"p_{exam_o}_result.download": "on", f"p_{subj_t}_result.download": "on", f"p_{form_t}_result.download": "on"})
 check("admin saves permissions", r.status_code in (302, 303))
 check("exam officer WITH explicit grant is allowed", "BLOCKED" not in statuses(EO).values(), statuses(EO))
-check("V155: teachers the School Admin ticked ARE allowed (grant works for teachers too)", "BLOCKED" not in statuses(TS).values() and "BLOCKED" not in statuses(TF).values(), (statuses(TS), statuses(TF)))
+check("teacher ticked by mistake is still blocked (grants never unlock teachers)", set(statuses(TS).values()) == {"BLOCKED"} and set(statuses(TF).values()) == {"BLOCKED"})
 tok = csrf(ADM, "/admin/result-permissions"); ADM.post("/admin/result-permissions", data={"csrf_token": tok})
-check("revoking the grant blocks exam officer AND teachers again at once", all(set(statuses(c).values()) == {"BLOCKED"} for c in (EO, TS, TF)))
+check("revoking the grant blocks the exam officer again at once", set(statuses(EO).values()) == {"BLOCKED"})
 # teachers keep viewing; buttons hidden
 r = TF.get(f"/result/{stu}"); h = r.get_data(as_text=True)
 check("form teacher can still view the result page", r.status_code == 200, r.status_code)
