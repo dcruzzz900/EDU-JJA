@@ -1,5 +1,6 @@
 import sqlite3
 import os
+from pathlib import Path
 import re
 import datetime as _dt
 import secrets as _secrets
@@ -63,10 +64,14 @@ _sqlite_ready_lock = __import__("threading").Lock()
 _sqlite_ready = False
 
 
-def _sqlite_connect(track=True):
+def _sqlite_connect(track=True, create=False):
     # In fallback the connection records whether SQLite was written to, which decides if returning to PostgreSQL is safe.
     factory = _fo.TrackedConnection if (track and _fo.in_fallback()) else sqlite3.Connection
-    conn = sqlite3.connect(DB_PATH, timeout=30, factory=factory)
+    if persistent_storage.persistence_required() and not create:
+        # mode=rw never creates: a database that vanishes while running must not come back as an empty file.
+        conn = sqlite3.connect(Path(DB_PATH).absolute().as_uri() + "?mode=rw", uri=True, timeout=30, factory=factory)
+    else:
+        conn = sqlite3.connect(DB_PATH, timeout=30, factory=factory)
     conn.row_factory = sqlite3.Row
     configure_connection(conn, wal=_WAL)
     return conn
@@ -2044,8 +2049,11 @@ def _init_sqlite(reset=False):
         os.remove(DB_PATH)
 
     fresh = not os.path.exists(DB_PATH)
-    conn = _sqlite_connect(track=False)     # setup work is not "data written during an outage"
+    conn = _sqlite_connect(track=False, create=fresh)     # setup work is not "data written during an outage"
     try:
+        if not fresh and persistent_storage.persistence_required() and not table_exists(conn, "schools"):
+            raise persistent_storage.DatabaseUnusableError(
+                f"{DB_PATH} opens but has no 'schools' table. Refusing to build an empty application schema over it.")
         _run_migrations_with_lock(conn)
 
         # SKIP_DEMO_SEED=1 (recommended for any public deployment): don't create
