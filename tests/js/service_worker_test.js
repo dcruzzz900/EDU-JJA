@@ -69,7 +69,7 @@ function fakeNet() {
     const url = new URL(typeof input === "string" ? input : input.url, ORIGIN), p = url.pathname + url.search, method = (init.method || input.method || "GET").toUpperCase();
     n.log.push({ method, p, cache: (input && input.cache) || init.cache, prep: !!(init.headers && init.headers["X-SH-Prepare"]) });
     if (!n.online) throw new TypeError("network down");
-    if (url.pathname === "/api/sync/ping") return json({ ok: true });
+    if (url.pathname === "/api/health") return json({ ok: true });
     if (url.pathname === "/api/sync/session") return json({ authenticated: n.authed, fingerprint: n.fp, username: "aokafor", csrf: "tok", offline_window_days: 7 });
     if (url.pathname === "/api/sync/static-manifest") return json({ files: n.files });
     if (url.pathname === "/api/sync/report") return json({ ok: true });

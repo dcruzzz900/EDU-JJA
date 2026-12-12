@@ -12,7 +12,7 @@ function server() {
   s.fetch = async (url, init = {}) => {
     if (!s.online) throw new TypeError("down");
     s.calls.push(url);
-    if (url === "/api/sync/ping") return res(200, { ok: true });
+    if (url === "/api/health") return res(200, { ok: true });
     if (url === "/api/sync/session") return res(200, { authenticated: s.authed, fingerprint: s.fp, username: s.user, csrf: "tok", offline_window_days: 7, offline_idle_minutes: 0 });
     if (url === "/api/sync/report") return res(200, { ok: true });
     if (url === "/logout") { s.logouts++; return res(200, {}); }

@@ -9,7 +9,7 @@ function fakeServer() {
     headers: { get: (k) => hdr[k] || hdr[k.toLowerCase()] || null }, clone() { return this; }, json: async () => body });
   s.fetch = async (url, init = {}) => {
     if (!s.online) throw new TypeError("network down");
-    if (url === "/api/sync/ping") return res(200, { ok: true });
+    if (url === "/api/health") return res(200, { ok: true });
     if (url === "/api/sync/session") return res(200, { authenticated: s.authed, fingerprint: s.fp || "fp-teacher", username: "aokafor", csrf: "tok-1", offline_window_days: 7 });
     if (url === "/api/sync/report") return res(200, { ok: true });
     const id = init.headers["X-Change-Id"]; s.log.push({ url, id, headers: init.headers, body: init.body });

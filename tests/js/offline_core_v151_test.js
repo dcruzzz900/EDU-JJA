@@ -15,7 +15,7 @@ function server() {
   s.fetch = async (url, init = {}) => {
     if (s.hook && url.startsWith("/api/scores")) s.hook();
     if (!s.online) throw new TypeError("network down");
-    if (url === "/api/sync/ping") return s.ping ? s.ping() : res(200, { ok: true });
+    if (url === "/api/health") return s.ping ? s.ping() : res(200, { ok: true });
     if (url === "/api/sync/session") return res(200, { authenticated: s.authed, fingerprint: s.fp || "fp-a", username: "aokafor", csrf: "tok", offline_window_days: 7 });
     if (url === "/api/sync/report") return res(200, { ok: true });
     const id = init.headers["X-Change-Id"];
