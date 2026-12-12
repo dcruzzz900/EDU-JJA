@@ -17,3 +17,7 @@
 /* V117: the indicator also sits in the Student, Parent and Super Admin headers (not only the staff one); it is a plain status chip there */
 span.sh-conn{cursor:default}
 .topbar-actions .sh-conn{flex:none}
+
+.sh-conn[data-state=limited]{color:#8a4b00;background:#fff3de;border-color:#e08a00}
+.sh-conn[data-state=limited] i{background:#e08a00}
+html[data-sh-network=weak] *{animation:none!important;transition:none!important;backdrop-filter:none!important}
