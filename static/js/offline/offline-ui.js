@@ -93,6 +93,8 @@
     var sub = [];
     if (s.pending && st !== "syncing") sub.push(s.pending + " pending");
     if (s.conflicts) sub.push(s.conflicts + " need review");
+    if (s.quality === "limited" && st !== "syncing" && st !== "failed") { st = "limited"; text = "Limited connection"; }
+    document.documentElement.setAttribute("data-sh-network", s.network || "unknown");
     chip.setAttribute("data-state", st);
     chip.querySelector(".sh-conn-text").textContent = text;
     chip.querySelector(".sh-conn-sub").textContent = sub.length ? "· " + sub.join(" · ") : "";
@@ -132,15 +134,15 @@
   document.addEventListener("visibilitychange", function () { if (!document.hidden) connectionTick(); });
   /* V151: the periodic check slows down while the server stays unreachable (10s, 20s ... up to 2 min) and has a little jitter, so a whole school of
      phones coming back together does not hit the server in the same second. Any of the events above checks at once. */
-  var tickDelay = 10000;
+  var tickDelay = 30000;
   function tickLoop() {
     var hidden = document.hidden;
     (hidden ? Promise.resolve() : connectionTick()).catch(function () {}).then(function () {
-      tickDelay = core.state().online ? 10000 : Math.min(tickDelay * 2, 120000);
+      var st = core.state(); tickDelay = st.online ? (st.network === "weak" ? 50000 : 30000) : Math.min(tickDelay < 10000 ? tickDelay * 2 : (tickDelay >= 30000 && st.quality !== "offline" ? 10000 : tickDelay * 2), 60000);
       setTimeout(tickLoop, Math.round(tickDelay * (0.85 + 0.3 * Math.random())));
     });
   }
-  setTimeout(tickLoop, 10000);
+  setTimeout(tickLoop, 1000);                                          // first check right after start-up
 
   /* ---------- offline gate: access only for a limited time after the last online sign-in check ---------- */
   function gate() {

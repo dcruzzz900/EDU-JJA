@@ -17,7 +17,8 @@
 (function (root) {
   "use strict";
 
-  var MAX_AUTO_ATTEMPTS = 8, MAX_FILE_BYTES = 5 * 1024 * 1024, PING_TIMEOUT = 4000;
+  var MAX_AUTO_ATTEMPTS = 8, MAX_FILE_BYTES = 5 * 1024 * 1024, PING_TIMEOUT = 5000, SEND_TIMEOUT = 90000, MAX_TIMEOUTS = 4;
+  var BATCH = { weak: 3, moderate: 10, good: 40, unknown: 10 };
   var LEASE_TTL = 90000, MIN_FREE_BYTES = 5 * 1024 * 1024, MAX_RETRY_AFTER = 15 * 60 * 1000;   // V151
   var BACKOFF = [2000, 5000, 15000, 30000, 60000, 120000, 300000, 600000];
   var NEVER_QUEUE = /^\/(login|logout|account\/|platform|billing|ai\/|register|recover|activate|api\/(?!scores\/)|student\/logout|parent\/logout)/;
@@ -234,23 +235,43 @@
       return snapshot();
     }
 
-    /* reachability of OUR server (what matters for syncing), not "the internet" in general */
-    async function ping() {
-      var ctl = env.AbortController ? new env.AbortController() : null, t = ctl ? setTimeout(function () { ctl.abort(); }, PING_TIMEOUT) : null;
-      try {
-        var r = await fetchFn("/api/sync/ping", { cache: "no-store", credentials: "omit", signal: ctl ? ctl.signal : undefined });
-        /* V151: only OUR server's answer counts. A captive portal or proxy that answers 200 with a login page is not "online". */
-        if (!(r && r.ok)) return false;
-        try { var pj = await r.json(); return !!(pj && pj.ok === true); } catch (x) { return false; }
-      } catch (e) { return false; } finally { if (t) clearTimeout(t); }
+    /* connection class: the browser's own hint where it exists, else the measured health-check time; conservative when unknown */
+    var rtt = 0, timeouts = 0, inflight = null;
+    function netProfile() {
+      var c = (env.navigator && env.navigator.connection) || {}, t = c.effectiveType || "";
+      if (c.saveData || /2g/.test(t) || rtt > 2000) return "weak";
+      if (t === "3g" || rtt > 700) return "moderate";
+      return t === "4g" ? "good" : "unknown";
     }
+    /* reachability of OUR server. Returns "ok", "db" (server up, database not), "slow" (no answer in time), "server" (5xx) or "down". */
+    async function probe() {
+      var ctl = env.AbortController ? new env.AbortController() : null, late = false, began = now();
+      var t = ctl ? setTimeout(function () { late = true; ctl.abort(); }, PING_TIMEOUT) : null;
+      try {
+        var r = await fetchFn("/api/health", { cache: "no-store", credentials: "omit", signal: ctl ? ctl.signal : undefined });
+        if (!(r && r.ok)) return r && r.status >= 500 ? "server" : "down";
+        var j = await r.json(); rtt = now() - began;
+        if (!j || j.ok !== true) return "down";                  // a captive portal answering 200 is not "online"
+        return j.database === "error" ? "db" : "ok";
+      } catch (e) { if (late) { rtt = PING_TIMEOUT; return "slow"; } return "down"; } finally { if (t) clearTimeout(t); }
+    }
+    async function ping() { var k = await probe(); return k === "ok" || k === "db"; }
 
-    async function checkConnection() {
-      var up = await ping(), was = S.online;
-      S.online = up;
-      if (!up) { setStatus("offline", { error: "" }); return false; }
-      if (!was || S.status === "offline") setStatus("online");
-      return true;
+    function checkConnection() {
+      if (inflight) return inflight;                              // never two checks at once
+      inflight = (async function () {
+        var k = await probe(), deviceOff = env.navigator && env.navigator.onLine === false;
+        timeouts = k === "slow" ? timeouts + 1 : 0;
+        /* slow is not disconnected: stay online until several checks in a row get no answer at all */
+        S.online = !deviceOff && (k === "ok" || k === "db" || (k === "slow" && timeouts < MAX_TIMEOUTS));
+        S.dbOk = k !== "db";
+        S.quality = !deviceOff && (k === "db" || k === "server" || (k === "slow" && S.online)) ? "limited" : (S.online ? "online" : "offline");
+        S.network = netProfile();
+        if (!S.online) setStatus("offline", { error: "" });
+        else setStatus(S.status === "offline" ? "online" : S.status);
+        return S.online;
+      })().finally(function () { inflight = null; });
+      return inflight;
     }
 
     async function sessionInfo() {
@@ -481,7 +502,9 @@
       var r, init;
       try { init = await buildRequest(e, csrf); }
       catch (err) { return { kind: "failed", error: "This waiting change can no longer be opened on this device (the password was changed or the data is damaged). Discard it and enter it again." }; }
-      try { r = await fetchFn(e.url, init); }
+      var ctl = env.AbortController ? new env.AbortController() : null, t = ctl ? setTimeout(function () { ctl.abort(); }, SEND_TIMEOUT) : null;
+      if (ctl) init.signal = ctl.signal;
+      try { r = await fetchFn(e.url, init); if (t) clearTimeout(t); }
       catch (err) { return { kind: "retry", error: "Network error" }; }
       if (r.redirected && /\/login/.test(r.url || "")) return { kind: "retry", error: "Your session expired - sign in again to finish syncing" };
       var ack = r.headers && r.headers.get ? r.headers.get("X-Sync-Ack") : null;
@@ -511,6 +534,7 @@
       var haveLease = false;
       try {
         if (!(await checkConnection())) return snapshot();
+        if (!S.dbOk) { setStatus("failed", { error: "The server database is temporarily unavailable. Waiting changes are safe on this device." }); schedule(30000); return snapshot(); }
         if (store.lease) {
           haveLease = await store.lease("sync", owner, LEASE_TTL, now());
           if (!haveLease) { S.otherContext = true; return snapshot(); }          // another tab / the background worker is sending right now
@@ -524,6 +548,8 @@
         var all = await refreshCounts();
         var due = all.filter(function (e) { return e.userFp === S.fingerprint && e.state === "pending" && !e.superseded && (opts.manual || e.nextAt <= now()); });
         if (!due.length) { setStatus(S.failed || S.conflicts ? "failed" : "online", { error: S.failed ? "Some changes failed - see the Sync Center." : (S.conflicts ? "Some changes need administrator review." : "") }); return snapshot(); }
+        var more = 0, size = BATCH[S.network] || BATCH.unknown;
+        if (!opts.all && due.length > size) { more = due.length - size; due = due.slice(0, size); }   // the rest follows after a short pause
         var done = 0, okN = 0, failN = 0, confN = 0, retryN = 0;
         setStatus("syncing", { progress: { done: 0, total: due.length }, error: "" });
         for (var i = 0; i < due.length; i++) {
@@ -565,12 +591,12 @@
           done += 1; S.progress = { done: done, total: due.length }; emit("status", snapshot());
         }
         await refreshCounts();
-        var finished = !retryN && !failN && !confN;
+        var finished = !retryN && !failN && !confN && !more;
         if (okN) { S.lastSync = new Date(now()).toISOString(); await store.metaSet("lastSync", S.lastSync); }
-        setStatus(finished ? "completed" : "failed", { error: finished ? "" : (failN ? "Some changes failed - see the Sync Center." : (confN ? "Some changes need administrator review." : "Will retry automatically.")) });
+        setStatus(finished ? "completed" : "failed", { error: finished ? "" : (failN ? "Some changes failed - see the Sync Center." : (confN ? "Some changes need administrator review." : (more && !retryN ? "" : "Will retry automatically."))) });
         try { await fetchFn("/api/sync/report", { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json", "X-CSRF-Token": info.csrf },
           body: JSON.stringify({ device_id: S.deviceId, synced: okN, failed: failN, conflicts: confN }) }); } catch (x) {}
-        if (retryN) schedule();
+        if (retryN) schedule(); else if (more) schedule(S.network === "weak" ? 5000 : 1000);
         if (finished) { var t = setTimeout(function () { if (S.status === "completed") setStatus("online"); }, 5000); if (t && t.unref) t.unref(); }
         return snapshot();
       } finally {
