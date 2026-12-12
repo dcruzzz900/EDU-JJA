@@ -46,7 +46,3 @@
   }
   document.addEventListener('DOMContentLoaded',function(){greet();menu();sidebar();});
 })();
-
-/* V155: one copyright notice per page, ever (React / fragment swaps can never add a second). */
-(function(){function dedupe(){var n=document.querySelectorAll('.site-copyright');for(var i=1;i<n.length;i++){n[i].parentNode.removeChild(n[i]);}}
-if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',dedupe);else dedupe();})();
