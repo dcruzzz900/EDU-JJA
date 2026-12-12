@@ -6,6 +6,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
 from werkzeug.middleware.proxy_fix import ProxyFix
 from functools import wraps
+import gzip
 import os
 import csv_import as csvi
 import sqlite3
@@ -419,6 +420,29 @@ def _security_headers(response):
     return response
 
 
+# ---------- gzip for text responses (slow mobile links) ----------
+_COMPRESSIBLE = ("text/html", "text/css", "text/plain", "text/csv", "application/json", "application/javascript", "text/javascript", "image/svg+xml", "application/manifest+json")
+
+@app.after_request
+def _gzip_response(response):
+    if (request.method != "GET" or response.status_code != 200 or response.mimetype not in _COMPRESSIBLE
+            or "gzip" not in request.accept_encodings or "Content-Encoding" in response.headers
+            or "Range" in request.headers or (response.is_streamed and request.endpoint != "static")
+            or (response.content_length or 0) > 3 * 1024 * 1024):
+        return response
+    response.direct_passthrough = False
+    data = response.get_data()
+    if len(data) < 800:
+        return response
+    response.set_data(gzip.compress(data, compresslevel=5))
+    response.headers["Content-Encoding"] = "gzip"
+    response.vary.add("Accept-Encoding")
+    etag, _weak = response.get_etag()
+    if etag:
+        response.set_etag(etag, weak=True)
+    return response
+
+
 # ---------- strict per-file upload limits ----------
 UPLOAD_LIMITS = {"passport": 500 * 1024, "signature": 500 * 1024, "staff_document": 1 * 1024 * 1024, "learning_material": 1 * 1024 * 1024}
 
@@ -634,6 +658,23 @@ def require_scoped_permission(permission, school_level=None, department=None, cl
     uid=session.get("user_id"); sid=current_school_id()
     return bool(uid and sid and can_access_scope(uid,sid,permission,school_level,department,class_id,class_arm,subject_id))
 
+@app.route("/api/health")
+def api_health():
+    """Public, tiny health check: the server answering and the database answering are reported separately."""
+    database = "ok"
+    try:
+        conn = get_db()
+        try:
+            conn.execute("SELECT 1").fetchone()
+        finally:
+            conn.close()
+    except Exception:
+        database = "error"
+    resp = jsonify(ok=True, database=database)
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
 @app.route("/healthz")
 def healthz():
     """Cheap liveness probe for hosts like Railway (no login, no data)."""
@@ -760,7 +801,7 @@ def _resolve_subdomain_from_host():
 @app.before_request
 def _load_portal_school():
     g.portal_school = None
-    label = _resolve_subdomain_from_host()
+    label = None if request.path == "/api/health" else _resolve_subdomain_from_host()
     if label and label not in RESERVED_SUBDOMAINS:
         conn = get_db()
         g.portal_school = conn.execute("SELECT * FROM schools WHERE subdomain=?", (label,)).fetchone()
