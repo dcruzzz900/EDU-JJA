@@ -113,10 +113,8 @@ pages = {"login": A.app.test_client().get("/login"), "platform login": A.app.tes
          "student login": A.app.test_client().get("/student/login"), "offline": A.app.test_client().get("/offline"),
          "admin dashboard": ADM.get("/dashboard"), "teacher dashboard": TF.get("/dashboard"), "reports hub": ADM.get("/reports")}
 for n, r in pages.items(): check(f"footer text exact on {n}", r.status_code == 200 and r.get_data(as_text=True).count(FOOT) == 1, (r.status_code, r.get_data(as_text=True).count(FOOT)))
-for tpl in ("broadsheet_print", "offline", "platform_billing_audit"):
+for tpl in ("_result_sheet", "_cumulative_sheet", "broadsheet_print", "offline", "platform_billing_audit"):
     check(f"footer in standalone template {tpl}", FOOT in open(f"templates/{tpl}.html", encoding="utf-8").read())
-for tpl in ("_result_sheet", "_cumulative_sheet"):      # V155: result sheets must carry NO copyright line
-    check(f"no copyright line in result sheet template {tpl}", "All rights reserved" not in open(f"templates/{tpl}.html", encoding="utf-8").read())
 SM = A.app.test_client()
 with SM.session_transaction() as s: pass
 
@@ -158,7 +156,7 @@ check("school_id in the request is ignored (no tenant hopping)", d2["school_id"]
 dB = ADM_B.get("/api/presence/online").get_json(); check("other school's admin sees only their school", dB["school_id"] == SID2 and dB["total"] == 2, dB)
 check("teachers cannot read online counts", TS.get("/api/presence/online").status_code == 403)
 check("students cannot read online counts", SC.get("/api/presence/online").status_code == 403)
-check("School Admin dashboard no longer embeds the Online Now card (V155) but keeps the header counter", 'data-online-widget' not in ADM.get("/dashboard").get_data(as_text=True) and 'data-online-bubble' in ADM.get("/dashboard").get_data(as_text=True))
+check("dashboard embeds the school card", 'data-online-widget' in ADM.get("/dashboard").get_data(as_text=True))
 check("teacher dashboard has no online card", 'data-online-widget' not in TF.get("/dashboard").get_data(as_text=True))
 # Super Admin
 c = get_db(); c.execute("INSERT INTO platform_admins(name,username,password_hash) VALUES('Root Admin','root',?)", (PW,)); c.commit(); c.close()

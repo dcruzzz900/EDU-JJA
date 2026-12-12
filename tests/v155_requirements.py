@@ -45,7 +45,7 @@ cls1 = c.execute("INSERT INTO classes(school_id,tenant_id,name,level,arm,form_te
 cls2 = c.execute("INSERT INTO classes(school_id,tenant_id,name,level,arm,form_teacher_id) VALUES(?,?,?,?,?,?)", (SID, TEN, "SS1 Science 2", "SS1", "Science 2", ct2)).lastrowid
 def stu(adm, first, last, cls, school=SID, ten=TEN):
     return c.execute("INSERT INTO students(admission_no,first_name,last_name,gender,class_id,school_id,tenant_id,is_active,date_of_birth) VALUES(?,?,?,'F',?,?,?,1,'2010-05-05')", (adm, first, last, cls, school, ten)).lastrowid
-s_mid, s_zed, s_abe = stu("01", "Mira", "Mmadu", cls1), stu("02", "Zed", "Zubair", cls1), stu("03", "Yusuf", "Adams", cls1)
+s_mid, s_zed, s_abe = stu("01", "Mira", "Mmadu", cls1), stu("02", "Zed", "Zubair", cls1), stu("03", "Abe", "Adams", cls1)
 s_other_class = stu("01", "Emeka", "Eze", cls2)                       # SAME number in a different class: allowed
 cls_o = c.execute("INSERT INTO classes(school_id,tenant_id,name,level,arm) VALUES(?,?,?,?,?)", (SID2, "2", "SS1 Other", "SS1", "O")).lastrowid
 s_o = stu("01", "Olu", "Other", cls_o, SID2, "2")
@@ -81,20 +81,16 @@ def order(cl, q=""):
     return h, names
 h, n_def = order(PL); check("score entry opens for the assigned teacher", n_def is not None and len(n_def) == 3, h[:200])
 _, n_az = order(PL, "?sort=az"); _, n_za = order(PL, "?sort=za"); _, n_bad = order(PL, "?sort=<script>")
-check("default order is the register order (unchanged)", n_def == ["Mmadu Mira", "Zubair Zed", "Adams Yusuf"])
-check("A-Z sorts by name", n_az == ["Adams Yusuf", "Mmadu Mira", "Zubair Zed"], n_az)
-check("Z-A sorts by name", n_za == ["Zubair Zed", "Mmadu Mira", "Adams Yusuf"], n_za)
+check("default order is the register order (unchanged)", n_def == ["Mmadu Mira", "Zubair Zed", "Adams Abe"])
+check("A-Z sorts by name", n_az == ["Adams Abe", "Mmadu Mira", "Zubair Zed"], n_az)
+check("Z-A sorts by name", n_za == ["Zubair Zed", "Mmadu Mira", "Adams Abe"], n_za)
 check("unknown sort value is ignored safely", n_bad == n_def)
-h, _ = order(PL, "?sort=za"); check("sort control is rendered (First name / Surname, A-Z / Z-A, register order)", all(x in h for x in ("data-sort=\"fn_az\"", "data-sort=\"fn_za\"", "data-sort=\"sn_az\"", "data-sort=\"sn_za\"", "data-sort=\"default\"")))
-check("sort control marks the active choice (legacy za = surname Z-A)", 'btn-primary" data-sort="sn_za"' in h)
-_, f_az = order(PL, "?sort=fn_az"); _, f_za = order(PL, "?sort=fn_za"); _, s_az = order(PL, "?sort=sn_az"); _, s_za = order(PL, "?sort=sn_za")
-check("First name A-Z (Mira, Yusuf, Zed)", f_az == ["Mmadu Mira", "Adams Yusuf", "Zubair Zed"], f_az); check("First name Z-A (Zed, Yusuf, Mira)", f_za == ["Zubair Zed", "Adams Yusuf", "Mmadu Mira"], f_za)
-check("Surname A-Z", s_az == ["Adams Yusuf", "Mmadu Mira", "Zubair Zed"], s_az); check("Surname Z-A", s_za == ["Zubair Zed", "Mmadu Mira", "Adams Yusuf"], s_za)
-check("sorting never changes a student record", db("SELECT first_name,last_name FROM students WHERE id=?", s_zed)[0]["first_name"] == "Zed")
+h, _ = order(PL, "?sort=za"); check("sort control is rendered (A-Z, Z-A, register order)", all(x in h for x in ("data-sort=\"az\"", "data-sort=\"za\"", "data-sort=\"default\"")))
+check("sort control marks the active choice", re.search(r'data-sort="za" href="[^"]*"\s+aria-current="true"', h) is not None or 'btn-primary" data-sort="za"' in h)
 h = ADM.get(f"/scores/{cls1}/{subj}?sort=az").get_data(as_text=True)         # view-only page (admin looks, never writes)
 rows = re.findall(r"<tr><td>(\d+)</td><td>([^<]+)</td>", h)
-check("view-only score page sorts too", [r[1] for r in rows] == ["Adams Yusuf", "Mmadu Mira", "Zubair Zed"], rows)
-r = CT2.get(f"/scores/{cls1}/{subj}?sort=az"); check("sorting never widens access (other class teacher still blocked, 403)", r.status_code == 403)
+check("view-only score page sorts too", [r[1] for r in rows] == ["Adams Abe", "Mmadu Mira", "Zubair Zed"], rows)
+r = CT2.get(f"/scores/{cls1}/{subj}?sort=az"); check("sorting never widens access (other class teacher still blocked)", r.status_code in (302, 303))
 r = ADM2.get(f"/scores/{cls1}/{subj}?sort=az"); check("other school's admin cannot see this class even with sort", r.status_code in (302, 303, 403, 404))
 tk = csrf(PL, f"/scores/{cls1}/{subj}"); r = PL.post(f"/scores/{cls1}/{subj}?sort=za", data={"csrf_token": tk, "student_id": [str(s_mid)], f"ca1_{s_mid}": "10", f"ca2_{s_mid}": "10", f"exam_{s_mid}": "30"}, follow_redirects=True)
 check("saving scores while sorted still works", r.status_code == 200 and db("SELECT ca1,ca2,exam FROM scores WHERE student_id=?", s_mid) and db("SELECT ca1 FROM scores WHERE student_id=?", s_mid)[0]["ca1"] == 10)

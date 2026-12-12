@@ -87,12 +87,12 @@ with sync_playwright() as p:
     check("super admin greeting 'Welcome, Augustine! Good Evening'", "Welcome, Augustine! Good Evening" in pg.locator("h1:has([data-first-name])").first.inner_text().replace("\n", " ")); ctx.close()
     # ---------------------------------------------------------------- live online counts
     ctx = b.new_context(viewport={"width": 1200, "height": 800}); pg = ctx.new_page(); signin(pg, ADMIN); pg.goto(BASE + "/dashboard"); pg.wait_for_timeout(500)
-    before = int(pg.locator("[data-ob-count]").first.inner_text())     # V155: the header circle replaces the dashboard card
+    before = int(pg.locator("[data-online-total]").first.inner_text())
     ctx2 = b.new_context(); pg2 = ctx2.new_page(); signin(pg2, "tu"); pg2.goto(BASE + "/dashboard")
     try:
-        pg.wait_for_function(f"parseInt(document.querySelector('[data-ob-count]').textContent) > {before}", timeout=25000); ok = True
+        pg.wait_for_function(f"parseInt(document.querySelector('[data-online-total]').textContent) > {before}", timeout=25000); ok = True
     except Exception: ok = False
-    check("School Admin's online count rises by itself (no refresh) when a teacher signs in", ok, int(pg.locator("[data-ob-count]").first.inner_text()))
-    check("newly signed-in teacher appears by name in the school list", "Ugo Newcomer" in pg.locator("[data-ob-list]").text_content())
+    check("School Admin's online count rises by itself (no refresh) when a teacher signs in", ok, int(pg.locator("[data-online-total]").first.inner_text()))
+    check("newly signed-in teacher appears by name in the school list", "Ugo Newcomer" in pg.locator("[data-online-users]").inner_text())
     ctx2.close(); ctx.close(); b.close()
 print("\nPASSED" if not bad else "\nFAILED: %s" % bad); sys.exit(1 if bad else 0)
