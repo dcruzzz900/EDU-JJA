@@ -29,7 +29,12 @@ const PAGE_PREFIX = 'sh-pages-' + PAGES_VERSION + '-';
 const LOGIN_PATH = '/login';
 const META_CACHE = 'sh-meta';
 const USER_KEY = '/__sh_active_user';
-const NAV_TIMEOUT_MS = 4000;
+const NAV_TIMEOUT_MS = 4000;                                                // saved copy is shown after this long (800 ms on a weak link)
+const NAV_GIVE_UP_MS = 45000;                                               // nothing saved: a slow page is still waited for
+const AFTER_WRITE_MS = 30000;
+let lastWriteAt = 0;
+const weakNet = () => { const c = self.navigator && self.navigator.connection; return !!c && (c.saveData || /2g/.test(c.effectiveType || '')); };
+const checkedAt = new Map();                                                // static files already revalidated recently
 const PAGE_MAX = 700;                                                       // cached pages / images / API answers per person (oldest are evicted first)
 const API_READ = /^\/api\/(dashboard\/analytics|preferences)$/;              // read-only JSON that may be kept per person (never anything that writes)
 const TENANT_IMAGE = /^\/(school-logo|staff\/\d+\/photo|students\/\d+\/photo)$/;
@@ -365,7 +370,7 @@ async function drainQueue(reason) {
   const cr = self.SHOffline.makeCrypto(self.crypto && self.crypto.subtle ? self.crypto.subtle : null, store);
   const core = self.SHOffline.createCore({ store, crypto: cr, fetch: (u, i) => self.fetch(u, i), FormData: self.FormData, Blob: self.Blob, AbortController: self.AbortController, navigator: self.navigator });
   await core.init();
-  const st = await core.syncNow();
+  const st = await core.syncNow({ all: true });
   const info = { ok: true, reason, status: st.status, online: st.online, pending: st.pending, failed: st.failed, conflicts: st.conflicts, synced: st.synced, needsLogin: !!st.needsLogin, locked: !!st.locked, otherContext: !!st.otherContext };
   await broadcast(Object.assign({ type: 'SYNC_RESULT' }, info));
   return info;
@@ -408,12 +413,21 @@ async function sealedFetch(request, kind) {
   }
 }
 
-async function handleNavigation(request) {
+async function savedCopy(path) {
+  const user = await activeUser(), key = user ? await accessKey(user) : null;
+  return user && key ? getPage(user, key, path) : null;
+}
+async function markStale(page) {
+  const html = await page.text(), note = '<div class="no-print" role="status" style="padding:6px 12px;background:#fff3de;color:#8a4b00;font:14px sans-serif;text-align:center">Saved copy - it may be out of date. <a href="">Reload</a></div>';
+  return new Response(html.replace(/<body[^>]*>/i, (m) => m + note), { status: 200, headers: page.headers });
+}
+
+async function handleNavigation(request, event) {
   const url = new URL(request.url), path = url.pathname + url.search;
   const cacheable = !NEVER_CACHE.test(url.pathname);
   const isLogin = url.pathname === LOGIN_PATH;
-  try {
-    const res = await Promise.race([fetch(request), timeout(NAV_TIMEOUT_MS)]);
+  const network = (async () => {
+    const res = await fetch(request);
     if (isLogin && res.status < 500) refreshLoginShell(false);                 // the server answered: keep the anonymous copy fresh
     /* A protected page was redirected. For a browser navigation the worker only sees an "opaque" redirect (it cannot read where it points), so
        ask the server directly whether this person still has a session; if not, their offline access ends now. Throttled: at most every 30 s. */
@@ -426,6 +440,15 @@ async function handleNavigation(request) {
       }
     }
     return res;
+  })();
+  try {
+    network.catch(() => {});                                        // handled below; never an unhandled rejection
+    // after a save (or on a page with nothing saved) wait for the server; otherwise show the saved copy and keep downloading
+    const saved = cacheable && !isLogin && Date.now() - lastWriteAt > AFTER_WRITE_MS ? await savedCopy(path) : null;
+    if (!saved) return await Promise.race([network, timeout(NAV_GIVE_UP_MS)]);
+    event.waitUntil(network.catch(() => {}));
+    const first = await Promise.race([network, new Promise((r) => setTimeout(() => r(null), weakNet() ? 800 : NAV_TIMEOUT_MS))]);
+    return first || markStale(saved);
   } catch (err) {
     let user = await activeUser(), key = user ? await accessKey(user) : null;
     /* V152: a remembered person with valid offline access is never shown the sign-in page: it opens their dashboard instead */
@@ -434,7 +457,7 @@ async function handleNavigation(request) {
       if (user && key) {
         let page = await getPage(user, key, path);
         if (!page && url.pathname === '/') page = await getPage(user, key, '/dashboard');     // the installed app's start URL opens the dashboard offline
-        if (page) return page;
+        if (page) return markStale(page);
       }
     }
     /* V155: a signed-in person who opens a page that was never saved is NOT shown a "not available offline" screen: they are taken to their
@@ -455,6 +478,8 @@ async function staleWhileRevalidate(request) {
   let hit = await cache.match(request, { ignoreVary: true });
   const same = new URL(request.url).origin === self.location.origin;
   if (!hit && same) hit = await cache.match(request, { ignoreVary: true, ignoreSearch: true });   // V117: same file, different ?v= cache-buster
+  if (hit && (!same || Date.now() - (checkedAt.get(request.url) || 0) < (weakNet() ? 3600000 : 600000))) return hit;   // CDN URLs are version-pinned
+  checkedAt.set(request.url, Date.now());
   const net = fetchT(request, same ? 15000 : 3000).then((res) => { if (res && (res.ok || res.type === 'opaque')) cache.put(request, res.clone()).catch((e) => { if (isQuota(e)) broadcast({ type: 'STORAGE_LOW' }); }); return res; }).catch(() => null);
   if (hit) return hit;
   const res = await Promise.race([net, new Promise((r) => setTimeout(() => r(null), same ? 15000 : 2500))]);   // never hang a page on a blocked host
@@ -463,9 +488,9 @@ async function staleWhileRevalidate(request) {
 
 self.addEventListener('fetch', (event) => {
   const req = event.request;
-  if (req.method !== 'GET') return;
+  if (req.method !== 'GET') { if (!new URL(req.url).pathname.startsWith('/api/sync/')) lastWriteAt = Date.now(); return; }
   const url = new URL(req.url);
-  if (req.mode === 'navigate') { event.respondWith(handleNavigation(req)); return; }
+  if (req.mode === 'navigate') { event.respondWith(handleNavigation(req, event)); return; }
   if (url.origin === self.location.origin) {
     if (url.pathname === '/offline' || url.pathname === '/manifest.json' || url.pathname.startsWith('/static/')) event.respondWith(staleWhileRevalidate(req));
     else if (API_READ.test(url.pathname)) event.respondWith(sealedFetch(req, 'api'));
