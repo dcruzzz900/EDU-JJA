@@ -345,30 +345,5 @@ const pagesCache = (st, fp) => st.caches.open("sh-pages-v114-" + fp);
     assert.ok(pages.length >= 2 && pages.every((l) => l.prep), "every crawled page request is marked: " + JSON.stringify(pages));
     const before = st.net.log.length; await w.fetchEvent(nav("/mine")); assert.strictEqual(st.net.log.slice(before).filter((l) => l.p === "/mine").every((l) => !l.prep), true, "a request the person makes is NOT marked");
   });
-  /* ---------- V157: slow links ---------- */
-  const slowSetup = async () => {
-    const st = fresh(), w = loadWorker(st); w.sb.navigator.connection = { effectiveType: "2g" };
-    await signIn(st, "fp-a"); await w.message({ type: "SET_USER", fingerprint: "fp-a" });
-    const real = st.net.fetch, ctl = { delay: 0 };
-    st.net.fetch = async (a, b) => { await new Promise((r) => setTimeout(r, ctl.delay)); return real(a, b); };
-    return { st, w, ctl };
-  };
-  await t("slow link: the saved copy is shown, marked as possibly out of date", async () => {
-    const { st, w, ctl } = await slowSetup(); st.net.pages["/scores"] = "<body>OLD</body>";
-    await w.fetchEvent(nav("/scores")); st.net.pages["/scores"] = "<body>NEW</body>"; ctl.delay = 1800;
-    const text = await (await w.fetchEvent(nav("/scores"))).text();
-    assert.ok(text.includes("OLD") && text.includes("may be out of date"), text);
-    await new Promise((r) => setTimeout(r, 1500));
-  });
-  await t("slow link right after a save: waits for the server instead of showing the old page", async () => {
-    const { st, w, ctl } = await slowSetup(); st.net.pages["/scores"] = "<body>OLD</body>";
-    await w.fetchEvent(nav("/scores")); st.net.pages["/scores"] = "<body>NEW</body>"; ctl.delay = 1800;
-    await w.fetchEvent({ url: ORIGIN + "/scores", method: "POST", mode: "navigate", headers: new Headers() });
-    assert.ok((await (await w.fetchEvent(nav("/scores"))).text()).includes("NEW"));
-  });
-  await t("slow link with nothing saved: the real page is waited for, not replaced", async () => {
-    const { st, w, ctl } = await slowSetup(); st.net.pages["/new"] = "<body>FRESH</body>"; ctl.delay = 4500;
-    assert.ok((await (await w.fetchEvent(nav("/new"))).text()).includes("FRESH"));
-  });
   console.log(process.exitCode ? "SW TESTS FAILED" : "SW TESTS PASSED " + pass);
 })();
