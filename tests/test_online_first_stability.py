@@ -43,6 +43,6 @@ def test_reports_analytics_has_required_chart_types_and_filters():
     assert 'def bar_chart' in charts_src and 'def line_chart' in charts_src and 'def donut_chart' in charts_src
     # V106: the gender split is the shared admin-dashboard panel (partials/gender_panel.html), no longer a charts.py donut
     assert 'gender_panel(gender_stats' in page
-    for needle in ('charts.enrol', 'charts.subject', 'charts.class', 'charts.grades', 'charts.passfail',
+    for needle in ('data-sh-grouped=', 'enrol_payload', 'charts.subject', 'charts.class', 'charts.grades', 'charts.passfail',
                    'charts.trend', 'charts.attendance', 'charts.staff_att', 'charts.completion', 'charts.published', 'name="term_id"', 'name="class_id"', 'name="subject_id"'):
         assert needle in page, needle
