@@ -18,7 +18,3 @@ No database or dependency changes.
 - First visit to a never-saved page is still limited by the link.
 - On a very weak link a saved copy (marked) may show while the fresh one downloads; reload to see it.
 - No new pagination, image/payload reduction or query optimisation.
-
-## V157 - page weight
-- App icons and dashboard banner recompressed (about 480 KB to 115 KB). Parent list photos lazy-load.
-- Not done: student list pagination (needs server-side search; would change offline search of the full list).
