@@ -197,7 +197,7 @@ def database_file_problem(db_path: str) -> str | None:
 
 
 _HELP = ("Nothing was changed. Do not delete school.db or its -wal/-shm/-journal files. Run "
-         "tools/diagnose_sqlite.py and see docs/PERSISTENT_DISK.md.")
+         "diagnose_sqlite.py and see docs/PERSISTENT_DISK.md.")
 
 
 def assert_safe_to_initialise(data_dir: str, db_path: str, env: Mapping[str, str] | None = None) -> None:

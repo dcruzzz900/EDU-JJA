@@ -1,14 +1,31 @@
 """HTTP side of online-user monitoring (V154). See presence.py for the rules."""
+import logging
 import os
 
 from flask import g, jsonify, render_template, request, session, redirect, url_for
 
+import persistent_storage
 import presence as P
+
+
+def presence_db_path(instance_dir, env=None):
+    """PRESENCE_DB_PATH, else <data dir>/presence.db. Where a persistent disk is required it must stay on that disk."""
+    env = os.environ if env is None else env
+    default = os.path.join(instance_dir, "presence.db")
+    path = os.path.join(instance_dir, (env.get("PRESENCE_DB_PATH") or "").strip() or "presence.db")
+    if persistent_storage.persistence_required(env):
+        mount = os.path.realpath(persistent_storage.mount_path(env))
+        if os.path.commonpath([mount, os.path.realpath(path)]) != mount:
+            logging.getLogger("presence").warning("PRESENCE_DB_PATH is outside the persistent disk; using %s", default)
+            return default
+    return path
 
 
 def register_presence(app, deps):
     get_db, instance_dir, login_required = deps["get_db"], deps["INSTANCE_DIR"], deps["login_required"]
-    store = P.PresenceStore(os.path.join(instance_dir, "presence.sqlite"))
+    school_db = os.path.join(instance_dir, persistent_storage.DB_FILE_NAME)
+    store = P.PresenceStore(presence_db_path(instance_dir), protected=[school_db],
+                            make_dirs=not persistent_storage.persistence_required())
     app.config["PRESENCE_STORE"] = store
 
     def actor():
@@ -52,6 +69,8 @@ def register_presence(app, deps):
                 data = P.platform_summary(store, schools_list())
             elif session.get("user_id") and session.get("role") == "admin" and session.get("school_id"):
                 data = P.school_summary(store, session["school_id"])
+        except P.PresenceUnavailable:
+            pass                                   # already logged once; the counter is simply hidden
         except Exception:
             app.logger.exception("online summary failed")
         g._online_summary = data
@@ -62,11 +81,13 @@ def register_presence(app, deps):
 
     @app.route("/api/presence/heartbeat", methods=["POST"])
     def presence_heartbeat():
-        a = actor()
-        if not a:
-            return jsonify({"ok": False}), 401
         try:
+            a = actor()
+            if not a:
+                return jsonify({"ok": False}), 401
             store.touch(*a)
+        except P.PresenceUnavailable:
+            return jsonify({"ok": False, "error": "unavailable"}), 503
         except Exception:
             app.logger.exception("presence heartbeat failed")
             return jsonify({"ok": False}), 503
@@ -74,10 +95,16 @@ def register_presence(app, deps):
 
     @app.route("/api/presence/online")
     def presence_online():
-        if not actor():
-            return jsonify({"ok": False}), 401
+        try:
+            if not actor():
+                return jsonify({"ok": False}), 401
+        except Exception:
+            app.logger.exception("presence: account check failed")
+            return jsonify({"ok": False, "error": "unavailable"}), 503
         data = summary_for_session()
         if data is None:
+            if session.get("platform_admin_id") or (session.get("user_id") and session.get("role") == "admin"):
+                return jsonify({"ok": False, "error": "unavailable"}), 503
             return jsonify({"ok": False, "error": "forbidden"}), 403
         resp = jsonify(dict(data, ok=True))
         resp.headers["Cache-Control"] = "no-store"
@@ -99,6 +126,8 @@ def register_presence(app, deps):
                 for t, i in key:
                     if i:
                         store.remove(t, i)
+            except P.PresenceUnavailable:
+                pass
             except Exception:
                 app.logger.exception("presence sign-out failed")
 
@@ -106,7 +135,7 @@ def register_presence(app, deps):
     def _presence_touch(response):
         """Ordinary page views count as activity too (throttled), so a person is online even if JavaScript is blocked."""
         try:
-            if (request.method == "GET" and response.status_code == 200 and response.mimetype == "text/html"
+            if (store.available and request.method == "GET" and response.status_code == 200 and response.mimetype == "text/html"
                     and not request.path.startswith(("/static", "/api/")) and request.endpoint
                     and any(session.get(k) for k in ("user_id", "student_id", "parent_id", "platform_admin_id"))):
                 a = actor()

@@ -13176,6 +13176,10 @@ _offline_sync.init_offline_sync(app, login_required=login_required, current_term
 from presence_routes import register_presence
 register_presence(app, dict(get_db=get_db, INSTANCE_DIR=INSTANCE_DIR, login_required=login_required))
 
+# ---------- database health monitoring (runs in a separate process; never per request) ----------
+import db_health as _db_health
+_db_health.register(app, platform_admin_required)
+
 
 if __name__ == "__main__":
     debug_mode = os.environ.get("FLASK_DEBUG", "1") == "1"
