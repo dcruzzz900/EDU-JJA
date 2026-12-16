@@ -67,6 +67,10 @@ Score entry and results pages are not individually exercised by the new suite.
 - `school.db`: integrity ok (2 schools, 48 users, 1145 students, 3033 scores, 14 attendance records).
 - Dec 10 copy in `forensics/manual`: first header byte was NUL, so `school.db` has been damaged once before. The Dec 11 `repair` copy passes integrity.
 - Both bad presence files have a zeroed header.
-- **Candidate cause, not proven:** gunicorn gthread writing its NUL wake-up byte to a closed, reused descriptor at worker shutdown.
-  `gunicorn.conf.py` (new) keeps that pipe open until exit. Simulated only; not run against real gunicorn.
-  Whether this explains 16 or more zero bytes in the presence file is still open.
+- Production runs gunicorn 27.0.1. Hexdumps: the damaged runs all start at byte 0 (school.db 1 byte, presence 23 bytes on
+  Dec 14, at least 60 on Dec 10).
+- **Candidate cause, not proven:** gunicorn gthread writing its one-byte NUL wake-up to a descriptor number that now belongs
+  to a database. A shutdown alone could produce only a few writes, so it does not explain the longer runs; the pipe's number
+  being closed while the worker runs would. No code closing it was found in the app (libraries not audited).
+- `gunicorn.conf.py` moves the pipe to a high descriptor, checks it before each write and logs `PIPE GUARD` if it changed.
+  Tested with a stand-in queue only, not real gunicorn.
