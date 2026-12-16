@@ -229,6 +229,26 @@ class Resilience(unittest.TestCase):
             assert r.get_json()['main']['integrity'] == 'ok', r.get_json()
         """)
 
+    @unittest.skipIf(os.name != "posix", "needs POSIX descriptors")
+    def test_14_gunicorn_pipe_guard_blocks_writes_into_a_database(self):
+        r = self.run_py(["-c", textwrap.dedent("""
+            import os, sqlite3, queue, runpy, types, logging
+            class Q:                                   # same attributes and write as gunicorn's PollableMethodQueue
+                def __init__(self): self._r, self._write_fd = os.pipe(); self._queue = queue.SimpleQueue()
+                def defer(self, cb, *a): self._queue.put(cb); os.write(self._write_fd, b'\\x00')
+                def close(self): os.close(self._write_fd)
+            q = Q(); old = q._write_fd
+            runpy.run_path('gunicorn.conf.py')['post_worker_init'](types.SimpleNamespace(method_queue=q, log=logging.getLogger()))
+            q.defer(print); assert os.read(q._r, 9) == b'\\x00'      # normal wake-up still works
+            p = os.path.join(os.environ['DATA_DIR'], 'x.db')
+            c = sqlite3.connect(p); c.execute('create table t(x)'); c.commit(); c.close()
+            f = os.open(p, os.O_RDWR); os.dup2(f, q._write_fd)         # worst case: the pipe's number now means a database
+            for _ in range(95): q.defer(print)
+            assert open(p, 'rb').read(16) == b'SQLite format 3\\x00'
+        """)])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("PIPE GUARD", r.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

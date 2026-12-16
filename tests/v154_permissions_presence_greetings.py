@@ -113,8 +113,11 @@ pages = {"login": A.app.test_client().get("/login"), "platform login": A.app.tes
          "student login": A.app.test_client().get("/student/login"), "offline": A.app.test_client().get("/offline"),
          "admin dashboard": ADM.get("/dashboard"), "teacher dashboard": TF.get("/dashboard"), "reports hub": ADM.get("/reports")}
 for n, r in pages.items(): check(f"footer text exact on {n}", r.status_code == 200 and r.get_data(as_text=True).count(FOOT) == 1, (r.status_code, r.get_data(as_text=True).count(FOOT)))
-for tpl in ("_result_sheet", "_cumulative_sheet", "broadsheet_print", "offline", "platform_billing_audit"):
+for tpl in ("offline", "platform_billing_audit"):
     check(f"footer in standalone template {tpl}", FOOT in open(f"templates/{tpl}.html", encoding="utf-8").read())
+for tpl in ("_result_sheet", "_cumulative_sheet", "broadsheet_print"):
+    check(f"no copyright footer on report sheet {tpl}", "All rights reserved" not in open(f"templates/{tpl}.html", encoding="utf-8").read())
+check("admin dashboard shows the copyright once, not twice", ADM.get("/dashboard").get_data(as_text=True).count("All rights reserved") == 1)
 SM = A.app.test_client()
 with SM.session_transaction() as s: pass
 
