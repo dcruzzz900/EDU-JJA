@@ -297,3 +297,5 @@
 
 /* V154: school copyright line inside the fitted sheet (single renderer: screen, print and PDF identical) */
 .rs-sheet .rs-copyright{margin:3px 0 0;padding:0;text-align:center;font-size:6.5pt;line-height:1.2;color:#64748b;overflow-wrap:anywhere}
+/* The site footer is never printed on a report sheet (it is a screen footer, shown once). */
+@media print{body:has(.rs-sheet) .site-copyright{display:none!important}}
