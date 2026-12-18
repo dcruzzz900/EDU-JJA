@@ -22,3 +22,11 @@ table{width:100%;border-collapse:separate;border-spacing:0;overflow:hidden;borde
    scrolling on narrow screens, so it doesn't need (and is actively broken by) the generic rule's display:block —
    putting it back to a real table just lets the wrapper's own scrolling do the job, with the header intact. */
 @media(max-width:700px){.bs-table{display:table;white-space:normal}}
+
+/* S/N column: one style for every student table (screen, print, dark mode and text-size settings inherit). */
+.sn-col{width:2.75rem;min-width:2.5rem;max-width:3.5rem;text-align:center!important;white-space:nowrap;font-variant-numeric:tabular-nums;padding-left:.4rem!important;padding-right:.4rem!important}
+th[data-sort]{cursor:pointer;user-select:none}
+th[data-sort]::after{content:"\2195";opacity:.35;margin-left:.3em;font-size:.8em}
+th[data-sort][aria-sort="ascending"]::after{content:"\25B2";opacity:.9}
+th[data-sort][aria-sort="descending"]::after{content:"\25BC";opacity:.9}
+@media print{th[data-sort]::after{content:none}}

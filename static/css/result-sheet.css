@@ -64,9 +64,13 @@
 /* signatures: ONE line above the name (the line itself or the signature image sits on it).
    V103: the blank space above the line was too tall (10mm) -> 6.5mm, so the signature sits close to its line. */
 .rs-sign{display:grid;grid-template-columns:1fr 1fr;gap:12mm;margin-top:3mm}.rs-sign div{text-align:center}
-.rs-sign .rs-line.rs-line-img{display:flex;align-items:flex-end;justify-content:center;height:auto;min-height:6.5mm}
-.rs-sign .rs-line img{max-height:11mm;max-width:50mm;display:block;margin:0 auto;border:0}   /* V103: the line is the wrapper, so it keeps its full width with a signature on it */
-.rs-line{display:block;height:6.5mm;border-bottom:1.5px solid var(--rs-accent)}
+/* Signature component (templates/partials/result_signature.html): image sits just above its line, 2px apart; identical on screen, print and PDF. */
+.result-signature{display:flex;flex-direction:column;align-items:center;justify-content:flex-end;gap:2px;margin-top:2mm;break-inside:avoid;page-break-inside:avoid}
+.result-signature-sign{display:flex;flex-direction:column;align-items:center;justify-content:flex-end;gap:2px;width:100%;break-inside:avoid;page-break-inside:avoid}
+.result-signature-img{display:block;max-width:130px;max-height:48px;width:auto;height:auto;object-fit:contain;margin:0 auto;border:0;opacity:1;filter:none;mix-blend-mode:normal;image-rendering:auto;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+.result-signature-space{display:block;height:6.5mm;width:100%}   /* room to sign by hand when no image is stored */
+.result-signature-line{display:block;width:100%;height:0;margin:0;padding:0;border-top:1.5px solid var(--rs-accent)}
+.result-signature-name{break-before:avoid;page-break-before:avoid}
 .rs-sign span{display:block;margin-top:.6mm;font-size:10.5pt;line-height:1.2}.rs-sign small{display:block;margin-top:.4mm;min-height:3.5mm;font-size:10.5pt;line-height:1.2;color:var(--rs-accent)}
 .rs-sign-stacked{grid-template-columns:1fr;max-width:80mm}.rs-sign-right{grid-template-columns:1fr 1fr;margin-left:40%}
 /* keys */
