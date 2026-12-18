@@ -68,6 +68,26 @@ def _ord(n):
     return f"{n}{suf}"
 
 
+def _signature_img(path, max_h=1.27 * cm, max_w=3.44 * cm):
+    """Signature for the fallback PDF: the same prepared image as the HTML sheet (48 x 130 px = 1.27 x 3.44 cm), else the original file."""
+    if not path or not os.path.exists(path):
+        return None
+    try:
+        import io as _io
+        import signature_render
+        from PIL import Image as PILImage
+        with open(path, "rb") as fh:
+            prepared = signature_render.optimised_png(fh.read())
+        if prepared is None:
+            return _img(path, max_h, max_w)
+        with PILImage.open(_io.BytesIO(prepared)) as im:
+            w, h = im.size
+        s = min(max_h / h, max_w / w)
+        return Image(_io.BytesIO(prepared), width=w * s, height=h * s, mask="auto")
+    except Exception:
+        return _img(path, max_h, max_w)
+
+
 def _img(path, max_h, max_w):
     if not path or not os.path.exists(path):
         return None
@@ -748,7 +768,7 @@ def signatures(cells, S, w=None):
     for role, sig, name, show_sig, show_date, date_iso in cells:
         rows, st = [], []
         if show_sig:
-            simg = _img(sig, 0.9 * cm, 4 * cm) if sig else None
+            simg = _signature_img(sig) if sig else None
             rows.append([simg if simg is not None else Spacer(1, 0.65 * cm)])
             st.append(("LINEBELOW", (0, 0), (0, 0), 1.1, pal.accent))
             rows.append([Paragraph(f"{_esc(role)}{(': ' + _esc(name)) if name else ''}", S.p(10 if w == W else 8.5, align=TA_CENTER))])

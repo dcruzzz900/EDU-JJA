@@ -15,6 +15,8 @@ import re
 MAX_BYTES = 5 * 1024 * 1024
 MAX_ROWS = 5000
 
+SERIAL_HEADINGS = {"s/n", "sn", "s_n", "s.n", "s.n.", "serial_no", "serial_number", "serial_no."}
+
 ALIASES = {
     "admission_number": "admission_no", "admission_no.": "admission_no", "admission": "admission_no",
     "register_number": "admission_no", "register_no": "admission_no", "reg_no": "admission_no",
@@ -76,7 +78,7 @@ def read_table(file_storage, required, optional=(), min_any=None):
     if min_any and not (set(min_any) & set(headers)):
         raise CsvProblem(f"The file needs at least one of these headings: {', '.join(sorted(min_any))}.")
     known = set(required) | set(optional)
-    ignored = [h for h in headers if h and h not in known]
+    ignored = [h for h in headers if h and h not in known and h not in SERIAL_HEADINGS]   # S/N in a downloaded register is display only
     rows = []
     for n, cells in enumerate(reader, start=2 + (len(text.splitlines()) - len(lines))):
         if not any((c or "").strip() for c in cells):

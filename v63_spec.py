@@ -773,7 +773,8 @@ def register_v63(app, h):
             conn.close()
             return redirect(url_for("class_register", class_id=class_id))
         conn.close()
-        return render_template("class_register.html", cls=cls, students=students, student_full_name=student_full_name)
+        import serial_numbers
+        return render_template("class_register.html", cls=cls, students=serial_numbers.add_serial_numbers(students), student_full_name=student_full_name)
 
     # expose for the dashboard link
     app.jinja_env.globals["v63_is_registrar"] = lambda: bool(session.get("user_id") and session.get("school_id") and _is_registrar_cached())

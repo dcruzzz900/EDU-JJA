@@ -39,6 +39,11 @@ def engine_available():
     return _state["ok"]
 
 
+IMAGES_READY_JS = """() => Promise.all(Array.from(document.images).map(img =>
+    (img.complete && img.naturalWidth) ? (img.decode ? img.decode().catch(() => {}) : null)
+    : new Promise(res => { img.addEventListener('load', res); img.addEventListener('error', res); setTimeout(res, 4000); })))"""
+
+
 def render_documents(app, session_data, documents, probe=None):
     """documents: list of full HTML strings. Returns a list of PDF bytes (one per document) or None if unavailable."""
     if not documents or not engine_available():
@@ -71,6 +76,7 @@ def render_documents(app, session_data, documents, probe=None):
                     page = ctx.new_page()
                     page.set_viewport_size({"width": 794, "height": 1123})   # the real A4 print width, so the page is laid out as it will be printed
                     page.goto(DOC_URL, wait_until="load")
+                    page.evaluate(IMAGES_READY_JS)        # logo, passport and signature fully decoded before the PDF is cut
                     page.emulate_media(media="print")
                     page.evaluate("window.dispatchEvent(new Event('beforeprint'))")   # re-run the one-page fit in the PRINT layout
                     page.wait_for_timeout(150)

@@ -9,6 +9,8 @@ from functools import wraps
 import gzip
 import os
 import csv_import as csvi
+import serial_numbers
+import signature_render
 import sqlite3
 import io
 import csv as csv_module
@@ -7149,6 +7151,7 @@ def my_class_roster(class_id):
     ).fetchall()
     can_edit_adm = can_edit_admission_no(conn, class_id)
     conn.close()
+    students = serial_numbers.add_serial_numbers(students)          # S/N: display only, numbered in the order shown
     return render_template(
         "my_class_roster.html", class_row=class_row, students=students, student_full_name=student_full_name,
         can_edit_adm=can_edit_adm
@@ -7347,12 +7350,12 @@ def my_class_csv_template(class_id):
     buf = io.StringIO()
     writer = csv_module.writer(buf)
     writer.writerow([
-        "admission_no", "first_name", "last_name", "other_names", "gender",
+        "S/N", "admission_no", "first_name", "last_name", "other_names", "gender",
         "date_of_birth", "religion", "parent_name", "parent_address", "parent_email", "parent_phone", "parent_relationship",
     ])
-    for s in students:
+    for n, s in enumerate(students, start=1):
         writer.writerow([
-            s["admission_no"], s["first_name"], s["last_name"], s["other_names"] or "",
+            n, s["admission_no"], s["first_name"], s["last_name"], s["other_names"] or "",
             s["gender"] or "", s["date_of_birth"] or "", s["religion"] or "",
             s["parent_name"] or "", s["parent_address"] or "", s["parent_email"] or "", s["parent_phone"] or "",
             s["parent_relationship"] or "",
@@ -7360,6 +7363,27 @@ def my_class_csv_template(class_id):
     mem = io.BytesIO(buf.getvalue().encode("utf-8"))
     fname = f"class_register_{class_row['name']}.csv".replace(" ", "_")
     return send_file(mem, mimetype="text/csv", as_attachment=True, download_name=fname)
+
+
+@app.route("/my-class/<int:class_id>/register/export")
+@login_required()
+def class_register_export(class_id):
+    """Class Register as CSV / Excel / PDF, numbered 1..N in the order shown on screen. Same access rule as the register page."""
+    conn = get_db()
+    class_row = _require_own_class(conn, class_id)
+    if not class_row:
+        conn.close()
+        flash("You're not the form teacher for that class.", "error")
+        return redirect(url_for("dashboard"))
+    students = conn.execute(
+        "SELECT * FROM students WHERE class_id=? AND is_active=1 ORDER BY last_name, first_name", (class_id,)).fetchall()
+    conn.close()
+    headers, rows = serial_numbers.with_serial_column(
+        ["Admission No.", "Student", "Gender", "Status", "Register No."],
+        [[s["admission_no"], student_full_name(s), s["gender"] or "", s["status"] or "Active", s["register_no"] or ""] for s in students])
+    fname = f"class_register_{class_row['name']}".replace(" ", "_")
+    fmt = request.args.get("format", "csv")
+    return _send_report(fmt if fmt in ("csv", "xlsx", "pdf") else "csv", "Class Register", headers, rows, fname, subtitle=class_row["name"])
 
 
 @app.route("/my-class/<int:class_id>/csv_upload", methods=["POST"])
@@ -8543,6 +8567,14 @@ def _file_data_uri(namespace, filename):
     return fs_access.data_uri(STORAGE, namespace, filename, max_bytes=600 * 1024)
 
 
+def _signature_data_uri(filename):
+    """A signer's stored signature prepared for the sheet (darker, trimmed, original untouched). Falls back to the original image."""
+    data = fs_access.read_bytes(STORAGE, NS_SIGNATURES, filename, 600 * 1024)
+    if data is None:
+        return None
+    return signature_render.data_uri(data, fs_valid.content_type_for_extension((filename or "").rsplit(".", 1)[-1].lower()))
+
+
 def ordinal_text(n):
     try:
         n = int(n)
@@ -8853,8 +8885,8 @@ def build_result_data(conn, student_id, term_id):
 
     rs["passport_path"] = _stored_path(NS_STUDENT_PHOTOS, student["photo_filename"]) if student["photo_filename"] and rs["show_passport"] else None
     rs["passport"] = _file_data_uri(NS_STUDENT_PHOTOS, student["photo_filename"]) if student["photo_filename"] and rs["show_passport"] else None
-    rs["teacher_sig"] = _file_data_uri(NS_SIGNATURES, teacher_signature_user["signature_filename"]) if teacher_signature_user else None
-    rs["principal_sig"] = _file_data_uri(NS_SIGNATURES, principal_signature_user["signature_filename"]) if principal_signature_user else None
+    rs["teacher_sig"] = _signature_data_uri(teacher_signature_user["signature_filename"]) if teacher_signature_user else None
+    rs["principal_sig"] = _signature_data_uri(principal_signature_user["signature_filename"]) if principal_signature_user else None
     rs["grading_scale"] = conn.execute("SELECT grade,min_score,max_score,remark FROM grade_scale WHERE school_id=? ORDER BY min_score DESC", (school_id,)).fetchall()
     promotion = info.get("promotion_status")
     term_row_for_dates = conn.execute("SELECT * FROM terms WHERE id=?", (term_id,)).fetchone()
@@ -9574,6 +9606,7 @@ def class_results_list(class_id):
     except Exception:
         review_info = None
     conn.close()
+    students = serial_numbers.add_serial_numbers(students)          # S/N: display only, numbered in the order shown
     return render_template(
         "class_results_list.html", students=students, class_row=class_row, term=term,
         student_full_name=student_full_name, all_terms=all_terms, review_info=review_info,
@@ -10096,14 +10129,15 @@ def report_broadsheet(fmt=None):
     subjects, rows_data = build_broadsheet_data(conn, class_id, term["id"])
     conn.close()
 
-    headers = ["S/N", "Admission No. / Register No.", "Student Name"] + [s["name"] for s in subjects] + ["Total", "Average", "Position"]
+    headers = ["Admission No. / Register No.", "Student Name"] + [s["name"] for s in subjects] + ["Total", "Average", "Position"]
     rows = []
-    for i, r in enumerate(rows_data, start=1):
-        row = [i, r["student"]["admission_no"], student_full_name(r["student"])]
+    for r in rows_data:
+        row = [r["student"]["admission_no"], student_full_name(r["student"])]
         for subj in subjects:
             row.append(r["scores"][subj["id"]]["total"])
         row.extend([r["total"], r["average"], r["position"]])
         rows.append(row)
+    headers, rows = serial_numbers.with_serial_column(headers, rows)      # S/N first, in the exported order
 
     fname = f"broadsheet_{class_row['name']}_{term['name']}".replace(" ", "_")
     return _send_report(fmt, "Broadsheet", headers, rows, fname)
