@@ -143,9 +143,14 @@ function step(dir){var i=STEPS.indexOf(live);if(i===-1){i=STEPS.indexOf(1);}
 // comes out of the print dialog matches the one-page shrink on screen, and result-sheet.css already
 // forces exact color reproduction in print (-webkit-print-color-adjust/print-color-adjust:exact).
 // Download PDF (the toolbar link) is unchanged and still gives an actual PDF file to save.
+function imagesReady(){   // never print before the logo, passport and signatures are loaded and decoded
+  return Promise.all([].map.call(document.images,function(i){
+    if(i.complete&&i.naturalWidth)return i.decode?i.decode().catch(function(){}):null;
+    return new Promise(function(r){i.addEventListener('load',r);i.addEventListener('error',r);setTimeout(r,4000);});
+  }));
+}
 function doPrint(){
-  fit();
-  window.print();
+  imagesReady().then(function(){fit();window.print();});
 }
 var mEl=document.getElementById('rsFontMinus'),pEl=document.getElementById('rsFontPlus'),rEl=document.getElementById('rsFontReset'),prEl=document.getElementById('rsPrint');
 if(mEl)mEl.addEventListener('click',function(){step(-1);});

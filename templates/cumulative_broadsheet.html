@@ -1,4 +1,4 @@
-{% extends "base.html" %}{% set result_print_blocked = not result_downloads_allowed() %}
+{% extends "base.html" %}{% from "partials/sn.html" import sn_th, sn_td %}{% set result_print_blocked = not result_downloads_allowed() %}
 {% block title %}Cumulative Broadsheet{% endblock %}
 {% block content %}
 <div class="report-header" style="border-bottom:3px solid {{ rs.accent if rs else '#1f3a5f' }};">
@@ -49,7 +49,7 @@
 <div class="table-responsive"><table class="cbs table table-hover align-middle">
     <thead>
     <tr>
-        <th rowspan="3">S/N</th>
+        {{ sn_th(3) }}
         <th rowspan="3" class="l">Student</th>
         {% for subj in subjects %}<th colspan="{{ per * terms|length + 1 }}">{{ subj.name }}</th>{% endfor %}
         <th rowspan="3">Average</th>
@@ -65,7 +65,7 @@
     <tbody>
     {% for r in rows %}
     <tr>
-        <td>{{ loop.index }}</td>
+        {{ sn_td(loop.index) }}
         <td class="l">{{ student_full_name(r.student) }}</td>
         {% for subj in subjects %}
         {% set sd = r.subjects[subj.id] %}

@@ -1,4 +1,4 @@
-{% extends "base.html" %}{% from "partials/identity_fields.html" import identity_fields %}
+{% extends "base.html" %}{% from "partials/identity_fields.html" import identity_fields %}{% from "partials/sn.html" import sn_th, sn_td %}
 {% block title %}My Class Register{% endblock %}
 {% block content %}
 <h1>My Class Register — {{ class_row.name }}</h1>
@@ -67,9 +67,11 @@
 <div class="card">
     <h3>Class Register</h3>
     <div class="table-responsive"><table class="table table-hover align-middle">
-        <tr><th>Admission No. / Register No.</th><th>Name</th><th>Gender</th><th>Actions</th></tr>
+        <thead><tr>{{ sn_th() }}<th>Admission No. / Register No.</th><th>Name</th><th>Gender</th><th>Actions</th></tr></thead>
+        <tbody>
         {% for s in students %}
-        <tr>
+        <tr data-sn-row>
+            {{ sn_td(s.sn) }}
             <td>{{ s.admission_no }}</td>
             <td>{{ student_full_name(s) }}</td>
             <td>{{ s.gender or '—' }}</td>
@@ -79,7 +81,7 @@
             </td>
         </tr>
         <tr id="edit_{{ s.id }}" class="hidden-row">
-            <td colspan="4">
+            <td colspan="5">
                 <form method="POST" action="{{ url_for('my_class_edit_student', class_id=class_row.id, student_id=s.id) }}"
                       style="display:flex; gap:0.5rem; flex-wrap:wrap; align-items:flex-end; padding:0.5rem 0;">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
@@ -107,6 +109,7 @@
             </td>
         </tr>
         {% endfor %}
+        </tbody>
     </table></div>
 </div>
 <style>.hidden-row { display: none; }</style>

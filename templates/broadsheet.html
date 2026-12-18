@@ -1,4 +1,4 @@
-{% extends "base.html" %}{% set result_print_blocked = not result_downloads_allowed() %}
+{% extends "base.html" %}{% from "partials/sn.html" import sn_th, sn_td %}{% set result_print_blocked = not result_downloads_allowed() %}
 {% block title %}Broadsheet{% endblock %}
 {% block content %}
 <div class="report-header">
@@ -36,13 +36,13 @@
 <div style="overflow-x:auto;">
 <table class="bs-table table table-hover align-middle">
     <thead>
-    <tr><th rowspan="2">S/N</th><th rowspan="2">Student</th>{% set _ca3 = ca3_on() %}{% for subj in subjects %}<th colspan="{{ 5 if _ca3 else 4 }}">{{ subj.name }}</th>{% endfor %}<th rowspan="2">Total</th><th rowspan="2">Average</th><th rowspan="2">Position</th></tr>
+    <tr>{{ sn_th(2) }}<th rowspan="2">Student</th>{% set _ca3 = ca3_on() %}{% for subj in subjects %}<th colspan="{{ 5 if _ca3 else 4 }}">{{ subj.name }}</th>{% endfor %}<th rowspan="2">Total</th><th rowspan="2">Average</th><th rowspan="2">Position</th></tr>
     <tr>{% for subj in subjects %}<th>1st CA</th><th>2nd CA</th>{% if _ca3 %}<th>3rd CA</th>{% endif %}<th>Exam</th><th>Total</th>{% endfor %}</tr>
     </thead>
     <tbody>
     {% for r in rows %}
     <tr>
-        <td>{{ loop.index }}</td>
+        {{ sn_td(loop.index) }}
         <td>{{ student_full_name(r.student) }}</td>
         {% for subj in subjects %}{% set c = r.scores[subj.id] %}
         <td>{{ c.ca1 }}</td><td>{{ c.ca2 }}</td>{% if _ca3 %}<td>{{ c.ca3 }}</td>{% endif %}<td>{{ c.exam }}</td><td><b>{{ c.total }}</b>{% if c.grade != '-' %} ({{ c.grade }}){% endif %}</td>

@@ -4,6 +4,7 @@
    sheet when it's on. Result Display Settings (rs) still decides everything SHOWN (passport, logo,
    which fields, colours, signatures, etc.) -- it just no longer decides which of several designs
    to use, since there's only one now. #}
+{% from "partials/result_signature.html" import result_signature %}
 {% set show_cumulative = cumulative and cumulative.terms %}
 {# V101: FIVE more modern designs besides the classic one. Every section is captured once as a block below and
    then arranged by the school's chosen design (rs.template): the classic/executive/minimal/bold designs read
@@ -86,8 +87,8 @@
   {% if rs.show_principal_comment %}<div><span>Principal's Comment</span><p>{{ info.principal_comment if info.principal_comment else '' }}</p></div>{% endif %}</section>{% endif %}
 {% endset %}
 {% set b_sign %}{% if rs.show_teacher_signature or rs.show_teacher_sign_date or rs.show_principal_signature or rs.show_principal_sign_date %}<section class="rs-sign rs-sign-{{ rs.signature_layout }}">
-  {% if rs.show_teacher_signature or rs.show_teacher_sign_date %}<div>{% if rs.show_teacher_signature %}{% if rs.teacher_sig %}<i class="rs-line rs-line-img"><img src="{{ rs.teacher_sig }}" alt="Class teacher signature"></i>{% else %}<i class="rs-line"></i>{% endif %}<span>Class Teacher{% if teacher_name %}: {{ teacher_name }}{% endif %}</span>{% endif %}{% if rs.show_teacher_sign_date %}<small>Date: {{ info.teacher_signed_date|dmy if info.teacher_signed_date else '' }}</small>{% endif %}</div>{% endif %}
-  {% if rs.show_principal_signature or rs.show_principal_sign_date %}<div>{% if rs.show_principal_signature %}{% if rs.principal_sig %}<i class="rs-line rs-line-img"><img src="{{ rs.principal_sig }}" alt="Principal signature"></i>{% else %}<i class="rs-line"></i>{% endif %}<span>Principal{% if principal_name %}: {{ principal_name }}{% endif %}</span>{% endif %}{% if rs.show_principal_sign_date %}<small>Date: {{ info.principal_signed_date|dmy if info.principal_signed_date else '' }}</small>{% endif %}</div>{% endif %}
+  {{ result_signature('Class Teacher', rs.teacher_sig, teacher_name, rs.show_teacher_signature, rs.show_teacher_sign_date, info.teacher_signed_date|dmy if info.teacher_signed_date else '') }}
+  {{ result_signature('Principal', rs.principal_sig, principal_name, rs.show_principal_signature, rs.show_principal_sign_date, info.principal_signed_date|dmy if info.principal_signed_date else '') }}
 </section>{% endif %}
 {% endset %}
 {% set b_ntr %}{% if rs.next_term_resumes %}<section class="rs-ntr"><div><span>Next Term Resumes</span><b>{{ rs.next_term_resumes }}</b></div></section>{% endif %}
