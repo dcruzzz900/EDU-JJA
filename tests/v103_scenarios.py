@@ -99,7 +99,7 @@ check("the notification shows in the teacher's unread count", one("SELECT COUNT(
 
 # ---- 5) signature gap
 css = open(os.path.join(ROOT, "static/css/result-sheet.css")).read()
-check("blank space above the signature line is reduced (was 10mm)", ".rs-line{display:block;height:6.5mm" in css and "height:10mm" not in css.split("signatures")[1].split("/* keys */")[0])
+check("blank space above the signature line is reduced (was 10mm)", ".result-signature-space{display:block;height:6.5mm" in css and "height:10mm" not in css.split("signatures")[1].split("/* keys */")[0])
 
 # ---- 6) Next Term Resumes on the Academic Record page
 setting(show_next_term_resumes=1)
@@ -156,8 +156,10 @@ html_pdf._state.update(checked=True, ok=False)
 dash = html(ADMIN.get("/dashboard")); html_pdf._state.update(checked=False)
 check("the 'printing in a plain, generic layout' banner no longer appears", "plain, generic layout" not in dash and "PythonAnywhere" not in dash)
 tpl = open(os.path.join(ROOT, "templates/_result_sheet.html")).read()
-check("an uploaded signature sits ON a full-width line (wrapper keeps the width)", tpl.count('<i class="rs-line rs-line-img"><img') == 2)
-check("the signature image itself has no border that would shrink the line", ".rs-sign .rs-line img{" in css and "border:0" in css.split(".rs-sign .rs-line img{")[1].split("}")[0])
+sigtpl = open(os.path.join(ROOT, "templates/partials/result_signature.html")).read()
+check("both signers use the ONE shared signature component", tpl.count("result_signature(") == 2 and "<img" not in tpl.split("{% set b_sign %}")[1].split("{% endset %}")[0])
+check("an uploaded signature sits directly ABOVE a full-width line", sigtpl.index('class="result-signature-img"') < sigtpl.index('class="result-signature-line"') and ".result-signature-line{display:block;width:100%" in css)
+check("the signature image itself has no border that would shrink the line", "border:0" in css.split(".result-signature-img{")[1].split("}")[0])
 
 print(f"\n{PASS} passed, {len(FAIL)} failed")
 if FAIL: print("Failures:", FAIL)
