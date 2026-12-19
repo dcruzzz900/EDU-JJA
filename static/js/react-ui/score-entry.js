@@ -79,6 +79,7 @@
     return h("tr", { "data-row": r.id, className: r.status === "error" || r.status === "invalid" ? "table-danger" : "", onBlur: function (e) {
         if (!e.currentTarget.contains(e.relatedTarget)) p.onLeave(r.id);
       } },
+      h("td", { className: "sn-col" }, p.sn),                 /* S/N: position in the list shown; display only, never saved or synced */
       h("td", { className: "text-nowrap" }, r.adm),
       h("td", null, r.name),
       FIELDS.map(function (f) {
@@ -186,10 +187,10 @@
           h("button", { type: "button", className: "btn btn-primary", disabled: st.locked || bulk || !pending.length, onClick: saveAll }, bulk ? "Saving…" : "Save all changes"))),
       h("div", { className: "table-responsive" },
         h("table", { className: "table table-sm table-hover align-middle", id: "scoreTable" },
-          h("thead", null, h("tr", null, h("th", null, "Adm / Reg No."), h("th", null, "Student"),
+          h("thead", null, h("tr", null, h("th", { className: "sn-col", scope: "col" }, "S/N"), h("th", null, "Adm / Reg No."), h("th", null, "Student"),
             FIELDS.map(function (f) { return h("th", { key: f.key, className: "text-end" }, f.label, h("br"), h("small", { className: "muted" }, "max " + f.max)); }),
             h("th", { className: "text-end" }, "Total"), h("th", { className: "text-center" }, "Grade"), h("th", null, "Status"))),
-          h("tbody", null, visible.map(function (id) { return h(Row, { key: id, row: st.rows[id], locked: st.locked, dispatch: dispatch, onLeave: onLeave, onSave: saveRow, onEnter: onEnter }); })))),
+          h("tbody", null, visible.map(function (id, i) { return h(Row, { key: id, sn: i + 1, row: st.rows[id], locked: st.locked, dispatch: dispatch, onLeave: onLeave, onSave: saveRow, onEnter: onEnter }); })))),
       !visible.length && h("p", { className: "muted" }, "No student matches “" + query + "”."),
       h("p", { className: "small muted" }, "Rows save when you move to another row. Press Enter to go down a column, or Ctrl+S to save everything."));
   }
