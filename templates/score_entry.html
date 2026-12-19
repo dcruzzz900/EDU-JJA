@@ -1,4 +1,4 @@
-{% extends "base.html" %}
+{% extends "base.html" %}{% from "partials/sn.html" import sn_th, sn_td %}
 {% block title %}Score Entry{% endblock %}
 {% block content %}
 {% macro sort_bar() %}<nav class="no-print score-sort" aria-label="Sort students" style="display:flex;gap:.4rem;align-items:center;flex-wrap:wrap;margin:.25rem 0 .75rem"><span class="muted" style="font-size:.85rem">Sort students:</span>
@@ -13,10 +13,10 @@
 <div class="card" role="status" style="border-left:4px solid #d97706"><b>View only.</b> {{ read_only_reason }}{% if teacher_name %} Subject teacher: <b>{{ teacher_name }}</b>.{% endif %}{% if lock.locked %} Result status: <b>{{ lock.label }}</b>.{% endif %}</div>
 <div class="no-print" style="margin-bottom:1rem;"><a class="btn btn-primary btn-sm" href="{{ url_for('score_history_view', class_id=class_row.id, subject_id=subject_row.id) }}">View Change History</a> <a class="btn btn-sm" href="{{ url_for('score_overview') }}">← All classes &amp; subjects</a></div>
 {{ sort_bar() }}
-<div class="card"><div class="table-responsive"><table class="table table-hover align-middle" id="scoreViewTable">
-<thead><tr><th>Admission No. / Register No.</th><th>Student</th><th>CA1 (/{{ config.ca1_max }})</th><th>CA2 (/{{ config.ca2_max }})</th>{% if config.ca3_max %}<th>CA3 (/{{ config.ca3_max }})</th>{% endif %}<th>Exam (/{{ config.exam_max }})</th><th>Total</th><th>Grade</th><th>Remark</th></tr></thead>
-<tbody>{% for r in view_rows %}<tr><td>{{ r.adm }}</td><td>{{ r.name }}</td>{% if r.entered %}<td>{{ r.ca1 }}</td><td>{{ r.ca2 }}</td>{% if config.ca3_max %}<td>{{ r.ca3 or 0 }}</td>{% endif %}<td>{{ r.exam }}</td><td><b>{{ r.total }}</b></td><td>{{ r.grade }}</td><td>{{ r.remark }}</td>{% else %}<td colspan="{{ 5 if config.ca3_max else 4 }}" class="muted">Not entered yet</td><td></td><td></td>{% endif %}</tr>
-{% else %}<tr><td colspan="9" class="muted">No students in this class.</td></tr>{% endfor %}</tbody></table></div></div>
+<div class="card"><div class="table-responsive"><table class="table table-hover align-middle" id="scoreViewTable" data-sn-table>
+<thead><tr>{{ sn_th() }}<th>Admission No. / Register No.</th><th>Student</th><th>CA1 (/{{ config.ca1_max }})</th><th>CA2 (/{{ config.ca2_max }})</th>{% if config.ca3_max %}<th>CA3 (/{{ config.ca3_max }})</th>{% endif %}<th>Exam (/{{ config.exam_max }})</th><th>Total</th><th>Grade</th><th>Remark</th></tr></thead>
+<tbody>{% for r in view_rows %}<tr data-sn-row>{{ sn_td(r.sn) }}<td>{{ r.adm }}</td><td>{{ r.name }}</td>{% if r.entered %}<td>{{ r.ca1 }}</td><td>{{ r.ca2 }}</td>{% if config.ca3_max %}<td>{{ r.ca3 or 0 }}</td>{% endif %}<td>{{ r.exam }}</td><td><b>{{ r.total }}</b></td><td>{{ r.grade }}</td><td>{{ r.remark }}</td>{% else %}<td colspan="{{ 5 if config.ca3_max else 4 }}" class="muted">Not entered yet</td><td></td><td></td>{% endif %}</tr>
+{% else %}<tr><td colspan="10" class="muted">No students in this class.</td></tr>{% endfor %}</tbody></table></div></div>
 {% else %}
 <div class="no-print" style="margin-bottom:1rem;">
     <a class="btn btn-primary btn-sm" href="{{ url_for('score_history_view', class_id=class_row.id, subject_id=subject_row.id) }}">View Change History</a>
@@ -49,8 +49,9 @@
 <form data-no-hub method="POST">
 <label class="no-print">Reason for change <span class="muted">(required when the term's results are already published)</span><input type="text" name="change_reason" maxlength="300" placeholder="e.g. Score correction" class="form-control"></label>
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-    <div class="table-responsive"><table class="table table-hover align-middle" id="scoreTable">
-        <tr>
+    <div class="table-responsive"><table class="table table-hover align-middle" id="scoreTable" data-sn-table>
+        <thead><tr>
+            {{ sn_th() }}
             <th>Admission No. / Register No.</th>
             <th>Student</th>
             <th>CA1 (/{{ config.ca1_max }})</th>
@@ -58,9 +59,11 @@
             {% if config.ca3_max %}<th>CA3 (/{{ config.ca3_max }})</th>{% endif %}
             <th>Exam (/{{ config.exam_max }})</th>
             <th>Total</th>
-        </tr>
+        </tr></thead>
+        <tbody>
         {% for s in students %}
-        <tr class="student-row" data-search="{{ (s.admission_no ~ ' ' ~ student_full_name(s))|lower }}">
+        <tr class="student-row" data-sn-row data-search="{{ (s.admission_no ~ ' ' ~ student_full_name(s))|lower }}">
+            {{ sn_td(s.sn) }}
             <td>{{ s.admission_no }}</td>
             <td>
                 {{ student_full_name(s) }}
@@ -85,6 +88,7 @@
             </output></td>
         </tr>
         {% endfor %}
+        </tbody>
     </table></div>
     <button class="btn btn-primary" type="submit">Save Scores</button>
 </form>
@@ -117,4 +121,4 @@ document.querySelectorAll('.score-input').forEach(function(input) {
 </div>
 {% endif %}
 {% endblock %}
-{% block extra_scripts %}{% if not read_only %}{% include "partials/react_cdn.html" %}<script src="{{ url_for('static', filename='js/react-ui/score-entry.js') }}"></script>{% endif %}{% endblock %}
+{% block extra_scripts %}<script src="{{ url_for('static', filename='js/serial-number.js') }}"></script>{% if not read_only %}{% include "partials/react_cdn.html" %}<script src="{{ url_for('static', filename='js/react-ui/score-entry.js') }}"></script>{% endif %}{% endblock %}
