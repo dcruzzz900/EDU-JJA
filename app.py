@@ -7722,8 +7722,10 @@ def score_entry(class_id, subject_id):
         t = conn.execute("SELECT name FROM users WHERE id=? AND school_id=?", (cs["teacher_id"], current_school_id())).fetchone() if cs["teacher_id"] else None
         teacher_name = t["name"] if t else None
     conn.close()
+    shown_students = serial_numbers.add_serial_numbers(students)        # S/N: display only, numbered in the order shown
+    view_rows = serial_numbers.add_serial_numbers(view_rows)
     return render_template(
-        "score_entry.html", students=students, existing=existing, config=config,
+        "score_entry.html", students=shown_students, existing=existing, config=config,
         class_row=class_row, subject_row=subject_row, term=term, student_full_name=student_full_name,
         grade_bands=grade_bands, lock=lock, use_ca3=ca3_enabled(config),
         read_only=read_only, read_only_reason=_write_denied, view_rows=view_rows, teacher_name=teacher_name,
@@ -7830,15 +7832,19 @@ def score_csv_template(class_id, subject_id):
     buf = io.StringIO()
     writer = csv_module.writer(buf)
     use_ca3 = ca3_enabled(config)
-    # V104: headings are exactly the fields the import reads (no student_name / total columns, no comment row)
-    writer.writerow(["admission_no", "ca1", "ca2"] + (["ca3"] if use_ca3 else []) + ["exam"])
+    # V104: headings are the fields the import reads (no student_name / total columns, no comment row). S/N leads the file for the teacher's
+    # reference (same order as the sheet); the import ignores it and it is never stored.
+    rows = []
     for s in students:
         sc = existing.get(s["id"])
         ca1 = sc["ca1"] if sc else ""
         ca2 = sc["ca2"] if sc else ""
         ca3 = (sc["ca3"] or 0) if sc else ""
         exam = sc["exam"] if sc else ""
-        writer.writerow([s["admission_no"], ca1, ca2] + ([ca3] if use_ca3 else []) + [exam])
+        rows.append([s["admission_no"], ca1, ca2] + ([ca3] if use_ca3 else []) + [exam])
+    headers, rows = serial_numbers.with_serial_column(["admission_no", "ca1", "ca2"] + (["ca3"] if use_ca3 else []) + ["exam"], rows)
+    writer.writerow(headers)
+    writer.writerows(rows)
     mem = io.BytesIO(buf.getvalue().encode("utf-8"))
     fname = f"scores_{class_row['name']}_{subject_row['name']}.csv".replace(" ", "_")
     return send_file(mem, mimetype="text/csv", as_attachment=True, download_name=fname)

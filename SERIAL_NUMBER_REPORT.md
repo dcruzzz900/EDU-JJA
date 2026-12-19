@@ -14,6 +14,12 @@ was touched (`db.py`, `schema.sql`, `pg_migrations/`, `offline_sync.py` and `sta
 | Broadsheet print page and its PDF | none (Pos. only) | S/N before Student |
 | Broadsheet CSV / Excel / PDF export, broadsheet fallback PDF | numbered | unchanged output, now built by the shared helper |
 
+## Score Entry (added later)
+S/N is the first column in all three Score Entry views: the React grid teachers type in (numbered from the list actually shown, so it follows search and A-Z / Z-A),
+the no-JavaScript form, and the view-only table. Typing, saving, Enter-key navigation and the saved request are unchanged (the request carries scores only; browser storage
+holds no S/N). The score upload CSV template now starts with an S/N column (same order as the sheet); the import ignores it, so a downloaded file can be filled in and uploaded unchanged (tested).
+Tests: `tests/score_entry_serial_scenarios.py` (30 checks, real Chromium; React is served from a local React 19 bundle because this environment cannot reach the CDN that serves React 18.3.1 in production).
+
 ## How it works
 - `serial_numbers.py`: `add_serial_numbers(records, page, page_size)`, `with_serial_column(headers, rows, ...)`, `serial_start(...)`.
 - `templates/partials/sn.html`: `sn_th()` / `sn_td(n)`; `.sn-col` style in `responsive-ui.css` (narrow, centred, inherits dark mode and text size).
