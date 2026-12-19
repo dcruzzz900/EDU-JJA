@@ -209,7 +209,7 @@ check("class register upload: one bad row saves nothing", one("SELECT first_name
 sql("UPDATE result_publication SET status='draft' WHERE term_id=?", T1)        # scores of a published term are locked; reopen it for the import checks
 sidx = one("SELECT id FROM students WHERE admission_no='A-001' AND class_id=1")
 stpl = FT.get(f"/scores/1/{subs[0]}/csv_template").get_data(as_text=True).strip().splitlines()[0]
-check("score template has only the importable headings", stpl == "admission_no,ca1,ca2,exam", stpl)
+check("score template has only the importable headings (after the S/N reference column)", stpl == "S/N,admission_no,ca1,ca2,exam", stpl)
 sql("INSERT INTO scores(student_id,subject_id,term_id,ca1,ca2,ca3,exam) VALUES (?,?,?,10,12,0,35)", sidx, subs[0], T1) if False else None
 active_term = one("SELECT id FROM terms WHERE is_active=1")
 sql("INSERT OR IGNORE INTO scores(student_id,subject_id,term_id,ca1,ca2,ca3,exam) VALUES (?,?,?,10,12,0,35)", sidx, subs[0], active_term)
