@@ -263,6 +263,9 @@ post(ADMIN, "/results/workflow/1/1/reopen", {"reason": "Investigating a parent c
 check("setup: class 1 is reopened (unlocked, previously published)", one("SELECT status FROM result_publication WHERE class_id=1 AND term_id=1") == "reopened")
 check("the term-wide flag is STILL 1 throughout (class 2 is still published) — the exact ambiguity the fix removes",
       one("SELECT is_published FROM terms WHERE id=1") == 1)
+_c = get_db()                                    # only the assigned subject teacher may write scores
+_c.execute("UPDATE class_subjects SET teacher_id=(SELECT id FROM users WHERE role='admin' AND school_id=1 ORDER BY id LIMIT 1) WHERE class_id=1 AND subject_id=1")
+_c.commit(); _c.close()
 tk = tok(ADMIN, "/scores/1/1")
 r = ADMIN.post("/scores/1/1", data=[("csrf_token", tk), ("student_id", "1"), ("ca1_1", "19"), ("ca2_1", "10"), ("exam_1", "30"), ("change_reason", "")])
 check("editing a REOPENED (previously-published) class's score without a reason is refused",

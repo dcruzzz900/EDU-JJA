@@ -722,7 +722,7 @@ check("days seeded per school (tenant-isolated)", db().execute("SELECT COUNT(*) 
 r = a_c.get("/reports/analytics")
 t = html(r)
 check("analytics page renders", r.status_code == 200 and "internal server error" not in t.lower())
-check("analytics contains bar, line and donut charts plus KPI cards", t.count("<svg") >= 8 and "stroke-dasharray" in t and "<path" in t and "kpi" in t)
+check("analytics contains bar, line and donut charts plus KPI cards", t.count("<svg") >= 8 and "stroke-dasharray" in t and ("<polyline" in t or "<circle" in t) and "kpi" in t)
 for label in ("Gender distribution", "Class enrollment", "Subject performance", "Grade distribution", "Pass / fail", "Term-to-term", "Student attendance trend", "Staff attendance", "Result completion", "Published vs unpublished", "Class performance comparison"):
     check(f"analytics has: {label}", label.lower() in t.lower(), label)
 check("analytics shows our data only (not Zed/Other College)", "Zed" not in t and "Other College" not in t)
