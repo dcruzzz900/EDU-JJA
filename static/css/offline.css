@@ -21,3 +21,7 @@ span.sh-conn{cursor:default}
 .sh-conn[data-state=limited]{color:#8a4b00;background:#fff3de;border-color:#e08a00}
 .sh-conn[data-state=limited] i{background:#e08a00}
 html[data-sh-network=weak] *{animation:none!important;transition:none!important;backdrop-filter:none!important}
+
+/* the synchronizing message is a sentence: let it wrap instead of pushing the header off a small screen */
+.sh-conn[data-state=syncing]{white-space:normal;max-width:19rem;text-align:left;line-height:1.25;border-radius:14px}
+@media (max-width:640px){.sh-conn[data-state=syncing]{position:fixed;left:8px;right:80px;bottom:calc(88px + env(safe-area-inset-bottom,0px));max-width:none;justify-content:center;z-index:9990;box-shadow:0 4px 14px rgba(0,0,0,.18);font-size:.78rem}}
