@@ -1,6 +1,7 @@
 """Environment-driven backend selection.
 
-STORAGE_BACKEND            local (default) | r2
+STORAGE_BACKEND            local (default) | r2 | s3 (S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY, S3_BUCKET, S3_REGION,
+                           optional S3_ENDPOINT_URL, S3_KEY_PREFIX)
 R2_ACCOUNT_ID              Cloudflare account id (used to build the endpoint)
 R2_ACCESS_KEY_ID           R2 API token (Object Read & Write, scoped to the one bucket)
 R2_SECRET_ACCESS_KEY
@@ -66,6 +67,20 @@ def r2_settings(env):
     return settings
 
 
+def s3_settings(env):
+    """AWS S3, DigitalOcean Spaces and other S3-compatible services (STORAGE_BACKEND=s3)."""
+    names = ("S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY", "S3_BUCKET", "S3_REGION")
+    missing = [name for name in names if not (env.get(name) or "").strip()]
+    if missing:
+        raise StorageConfigError("STORAGE_BACKEND=s3 but these settings are missing: " + ", ".join(missing))
+    region = env["S3_REGION"].strip()
+    endpoint = (env.get("S3_ENDPOINT_URL") or "").strip() or f"https://s3.{region}.amazonaws.com"
+    mapped = {"R2_ACCESS_KEY_ID": env["S3_ACCESS_KEY_ID"], "R2_SECRET_ACCESS_KEY": env["S3_SECRET_ACCESS_KEY"],
+              "R2_BUCKET": env["S3_BUCKET"], "R2_ENDPOINT_URL": endpoint, "R2_KEY_PREFIX": env.get("S3_KEY_PREFIX"),
+              "R2_CACHE_SECONDS": env.get("S3_CACHE_SECONDS")}
+    return {**r2_settings(mapped), "region": region}
+
+
 def build_storage(roots, env=None):
     """roots: {namespace: local directory}. Raises StorageConfigError on any bad setting (fail closed:
     the app refuses to start rather than silently writing school files to a disk that may be wiped)."""
@@ -74,8 +89,8 @@ def build_storage(roots, env=None):
     local = LocalStorage(roots, flat_namespaces={NS_LOGOS})
     if backend == "local":
         return local
-    if backend == "r2":
-        from .r2 import R2Storage
-        remote = R2Storage.from_settings(r2_settings(env))
+    if backend in ("r2", "s3"):
+        from .r2 import R2Storage                                   # the same S3 protocol
+        remote = R2Storage.from_settings(r2_settings(env) if backend == "r2" else s3_settings(env))
         return FallbackStorage(remote, local) if _truthy(env.get("STORAGE_LOCAL_FALLBACK")) else remote
-    raise StorageConfigError(f"Unknown STORAGE_BACKEND {backend!r}. Use 'local' or 'r2'.")
+    raise StorageConfigError(f"Unknown STORAGE_BACKEND {backend!r}. Use 'local', 'r2' or 's3'.")

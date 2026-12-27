@@ -54,7 +54,7 @@ class R2Storage(FileStorage):
             endpoint_url=settings["endpoint_url"],
             aws_access_key_id=settings["access_key_id"],
             aws_secret_access_key=settings["secret_access_key"],
-            region_name="auto",
+            region_name=settings.get("region", "auto"),
             config=Config(signature_version="s3v4", s3={"addressing_style": "path"},
                           retries={"max_attempts": 3, "mode": "standard"},
                           connect_timeout=5, read_timeout=20),
