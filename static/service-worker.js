@@ -37,7 +37,7 @@ const weakNet = () => { const c = self.navigator && self.navigator.connection; r
 const checkedAt = new Map();                                                // static files already revalidated recently
 const PAGE_MAX = 700;                                                       // cached pages / images / API answers per person (oldest are evicted first)
 const API_READ = /^\/api\/(dashboard\/analytics|preferences)$/;              // read-only JSON that may be kept per person (never anything that writes)
-const TENANT_IMAGE = /^\/(school-logo|staff\/\d+\/photo|students\/\d+\/photo)$/;
+const TENANT_IMAGE = /^\/(school-logo|staff\/\d+\/photo|students\/\d+\/photo|screen-media\/[0-9a-f]{40}\.(png|jpg|gif|webp))$/;
 const SYNC_TAG = 'sh-sync';
 const SHELL = [
   '/offline', '/manifest.json',
@@ -106,20 +106,24 @@ async function loginShell() {
 self.addEventListener('install', (event) => {
   event.waitUntil((async () => {
     const cache = await caches.open(STATIC_CACHE);
-    await Promise.all(SHELL.map(async (u) => {                // one missing file must not fail the whole install
-      try { const res = await fetch(new Request(u, { credentials: 'same-origin', cache: 'reload' })); if (res && res.ok) await cache.put(u, res); } catch (e) { /* filled in later */ }
-    }));
-    // V117: ALL static files, not just the short list above, so a page that was never opened still has its CSS / JS / charts offline.
-    // (Static files hold no school data. Failures are ignored: a file that could not be fetched now is cached the first time it is used.)
+    // The server lists static files with their content version, the same address the pages ask for, so each file is
+    // downloaded once. A versioned address never changes content, so the browser's own copy may be used for it.
+    let files = [];
     try {
       const m = await fetchT(new Request('/api/sync/static-manifest', { credentials: 'omit', cache: 'no-store' }), 8000);
-      const files = m.ok ? ((await m.json()).files || []) : [];
-      for (let i = 0; i < files.length; i += 8) {
-        await Promise.all(files.slice(i, i + 8).map(async (u) => {
-          try { if (await cache.match(u)) return; const r = await fetchT(new Request(u, { credentials: 'same-origin', cache: 'reload' }), 10000); if (r && r.ok) await cache.put(u, r); } catch (e) { /* filled in later */ }
-        }));
-      }
-    } catch (e) { /* offline during install: the short list above and runtime caching still apply */ }
+      files = m.ok ? ((await m.json()).files || []) : [];
+    } catch (e) { /* offline during install: the short list below and runtime caching still apply */ }
+    const versioned = new Map(files.map((f) => [f.split('?')[0], f]));
+    const wanted = Array.from(new Set(SHELL.map((u) => versioned.get(u.split('?')[0]) || u).concat(files)));
+    const keep = async (u) => {                                // one missing file must not fail the whole install
+      try {
+        if (await cache.match(u)) return;
+        const mode = /[?&]v=[0-9a-f]{10}$/.test(u) ? 'default' : 'reload';
+        const r = await fetchT(new Request(u, { credentials: 'same-origin', cache: mode }), 10000);
+        if (r && r.ok) await cache.put(u, r);
+      } catch (e) { /* filled in later */ }
+    };
+    for (let i = 0; i < wanted.length; i += 8) await Promise.all(wanted.slice(i, i + 8).map(keep));
     EXTERNAL.forEach((u) => { fetchAsset(u, cache).catch(() => {}); });     // third-party files (and the font files named in the font stylesheet) in the background
     await refreshLoginShell(true);
     if (!self.registration.active) await self.skipWaiting();            // first install takes over at once; an UPDATE waits for the person (or for every tab to close)
@@ -322,6 +326,12 @@ async function fetchAsset(a, stat) {
 }
 
 let prepCtl = null;                                                             // aborted when the person signs out mid-download
+/* same value as page_mark() in app.py: the page without its clock stamp */
+async function pageMark(html) {
+  const bytes = new TextEncoder().encode(html.replace(/data-now="\d+"/g, 'data-now=""'));
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  return Array.from(digest.slice(0, 16), (b) => b.toString(16).padStart(2, '0')).join('');
+}
 async function prepare(seed, fp) {
   const key = await unlockedKey(fp);
   if (!fp || !key) { await broadcast({ type: 'PREPARE_DONE', cached: 0, failed: 0, error: 'locked' }); return; }
@@ -339,10 +349,21 @@ async function prepare(seed, fp) {
         /* X-SH-Prepare: this is the silent offline download, not the person using the app. The server never lets such a request change the browser's
            session cookie, so the crawl cannot queue "You don't have access to ..." messages for pages the person never opened, and cannot overwrite
            the cookie (and with it the security token of the form they are filling in) with an older copy. */
-        const res = await fetchT(job.u, 20000, { credentials: 'same-origin', signal: sig, headers: { 'X-SH-Prepare': '1' } });
+        const old = await getPage(fp, key, job.u), saved = old ? await old.text() : null;
+        const headers = { 'X-SH-Prepare': '1' };
+        if (saved !== null) headers['X-SH-Have'] = await pageMark(saved);      // unchanged pages are not sent again
+        const res = await fetchT(job.u, 20000, { credentials: 'same-origin', signal: sig, headers });
         if (res.ok && !res.redirected && res.headers.get('X-SH-User') === fp) {
-          await putPage(fp, key, job.u, res.clone()); cached++;
-          const html = await res.text();
+          let html;
+          if (res.status === 204 && res.headers.get('X-SH-Same') === '1' && saved !== null) {
+            const now = res.headers.get('X-SH-Now');                               // keep the saved page's clock current
+            html = /^\d+$/.test(now || '') ? saved.replace(/data-now="\d+"/g, `data-now="${now}"`) : saved;
+            await putPage(fp, key, job.u, new Response(html, { headers: { 'Content-Type': old.headers.get('Content-Type') } }));
+          } else {
+            await putPage(fp, key, job.u, res.clone());
+            html = await res.text();
+          }
+          cached++;
           for (const m of html.matchAll(/(?:href|src)="([^"#]+)"/g)) {
             const h = m[1].replace(/&amp;/g, '&');
             if (/^\/static\//.test(h) || EXTERNAL_HOSTS.test(h)) assets.add(h);
@@ -381,7 +402,7 @@ self.addEventListener('sync', (event) => {
     const r = await drainQueue('background-sync');
     // Anything the worker cannot do now but could do later (no connection, server busy) makes the browser retry with ITS back-off.
     // Needing a password, or waiting for an administrator, is not something a retry fixes: finish quietly - the page handles it when opened.
-    if (r.ok && !r.needsLogin && !r.locked && !r.otherContext && (!r.online || (r.pending > 0 && r.failed === 0 && r.conflicts === 0 && r.status === 'failed'))) {
+    if (r.ok && !r.needsLogin && !r.locked && !r.otherContext && (!r.online || r.pending > 0)) {
       if (!event.lastChance) throw new Error('retry later');
     }
   })());
