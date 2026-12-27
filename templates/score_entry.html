@@ -29,15 +29,26 @@
         Download the current scores as a CSV, fill it in on your computer, then upload it back — handy for entering many scores at once.
     </p></details>
     <a class="btn btn-primary btn-sm" href="{{ url_for('score_csv_template', class_id=class_row.id, subject_id=subject_row.id) }}">Download CSV Template</a>
-    <form data-no-hub method="POST" action="{{ url_for('score_csv_upload', class_id=class_row.id, subject_id=subject_row.id) }}" enctype="multipart/form-data" style="margin-top:1rem;">
-<label>Reason for change <span class="muted">(required if results are published)</span><input type="text" name="change_reason" maxlength="300" class="form-control"></label>
+    <form data-no-hub method="POST" action="{{ url_for('score_csv_upload', class_id=class_row.id, subject_id=subject_row.id) }}" enctype="multipart/form-data" id="csvForm" style="margin-top:1rem;">
+{# one "Reason for change" box per page: the upload takes it from the box by the score table #}
+<noscript><label>Reason for change <span class="muted">(required if results are published)</span><input type="text" name="change_reason" maxlength="300" class="form-control"></label></noscript>
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <label>Upload Completed CSV</label>
         <input type="file" name="csv_file" accept=".csv" required class="form-control">
         <button class="btn btn-primary" type="submit">Upload &amp; Save Scores</button>
+        <p class="muted" style="font-size:.85rem;margin:.5rem 0 0">Results already published? Fill in "Reason for change" below before uploading.</p>
     </form>
 </div>
 
+<script>
+document.addEventListener('input', function (e) {
+  var t = e.target;
+  if (!(t.id === 'seReason' || (t.name === 'change_reason' && t.closest('#scoreFallback')))) return;
+  var form = document.getElementById('csvForm'), copy = document.getElementById('csvReason');
+  if (!copy) { copy = document.createElement('input'); copy.type = 'hidden'; copy.id = 'csvReason'; copy.name = 'change_reason'; form.appendChild(copy); }
+  copy.value = t.value;
+});
+</script>
 <div id="scoreApp" data-config='{{ score_boot|tojson }}'></div>
 <div id="scoreFallback">
 {{ sort_bar() }}
