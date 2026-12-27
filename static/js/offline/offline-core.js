@@ -214,7 +214,7 @@
 
     async function refreshCounts() {
       var all = await store.all(), mine = all.filter(function (e) { return !S.fingerprint || e.userFp === S.fingerprint; });
-      S.pending = mine.filter(function (e) { return e.state === "pending"; }).length;
+      S.pending = mine.filter(function (e) { return e.state === "pending" && !e.superseded; }).length;   // a replaced entry is represented by its newer one
       S.failed = mine.filter(function (e) { return e.state === "failed"; }).length;
       S.conflicts = mine.filter(function (e) { return e.state === "conflict"; }).length;
       S.otherUsers = all.length - mine.length;
@@ -505,8 +505,8 @@
       var ctl = env.AbortController ? new env.AbortController() : null, t = ctl ? setTimeout(function () { ctl.abort(); }, SEND_TIMEOUT) : null;
       if (ctl) init.signal = ctl.signal;
       try { r = await fetchFn(e.url, init); if (t) clearTimeout(t); }
-      catch (err) { return { kind: "retry", error: "Network error" }; }
-      if (r.redirected && /\/login/.test(r.url || "")) return { kind: "retry", error: "Your session expired - sign in again to finish syncing" };
+      catch (err) { return { kind: "retry", temporary: true, error: "Network error" }; }
+      if (r.redirected && /\/login/.test(r.url || "")) return { kind: "retry", temporary: true, error: "Your session expired - sign in again to finish syncing" };
       var ack = r.headers && r.headers.get ? r.headers.get("X-Sync-Ack") : null;
       var j = {}; try { j = await r.clone().json(); } catch (x) {}
       if (r.status === 409 && ack === e.id && j.conflict) return { kind: "conflict", error: j.error || "Conflict: an administrator must review this change.", json: j };
@@ -527,6 +527,20 @@
     /* replay every pending change of the signed-in user, oldest first.
        V151: only ONE context (tab or service worker) syncs at a time (lease in IndexedDB); each entry is marked in flight before it is sent, and
        afterwards only the SAME revision is deleted or updated, so an edit made while it was travelling is never lost or resurrected. */
+    /* Status from what is really left in the WHOLE queue: waiting work means "in progress" (more batches, or a retry is
+       scheduled), "failed" only for changes the server will not take without someone acting, "completed" only when nothing is left. */
+    function settle(extraError) {
+      var attention = S.failed + S.conflicts;
+      var note = S.failed ? "Some changes failed - see the Sync Center." : (S.conflicts ? "Some changes need administrator review." : "");
+      if (!S.online) return setStatus("offline", { error: extraError || note });
+      if (S.pending) return setStatus("syncing", { error: extraError || note });
+      S.cycleSent = 0;
+      if (attention) return setStatus("failed", { error: note });
+      var was = S.status;
+      setStatus(was === "syncing" || was === "completed" ? "completed" : "online", { error: "" });
+      if (S.status === "completed") { var t = setTimeout(function () { if (S.status === "completed") setStatus("online"); }, 5000); if (t && t.unref) t.unref(); }
+    }
+
     async function syncNow(opts) {
       opts = opts || {};
       if (running) return snapshot();
@@ -534,24 +548,30 @@
       var haveLease = false;
       try {
         if (!(await checkConnection())) return snapshot();
-        if (!S.dbOk) { setStatus("failed", { error: "The server database is temporarily unavailable. Waiting changes are safe on this device." }); schedule(30000); return snapshot(); }
+        if (!S.dbOk) { await refreshCounts(); settle("The server database is temporarily unavailable. Waiting changes are safe on this device."); schedule(30000); return snapshot(); }
         if (store.lease) {
           haveLease = await store.lease("sync", owner, LEASE_TTL, now());
-          if (!haveLease) { S.otherContext = true; return snapshot(); }          // another tab / the background worker is sending right now
+          if (!haveLease) { S.otherContext = true; await refreshCounts(); emit("status", snapshot()); if (S.pending) schedule(5000); return snapshot(); }          // another tab / the background worker is sending right now
         }
         S.otherContext = false;
         var info;
-        try { info = await sessionInfo(); } catch (e) { setStatus("failed", { error: "Could not reach the server session." }); return snapshot(); }
+        try { info = await sessionInfo(); } catch (e) { await refreshCounts(); settle("Could not reach the server session. Will retry automatically."); if (S.pending) schedule(10000); return snapshot(); }
         if (!info.authenticated) { setStatus("failed", { needsLogin: true, error: "Sign in again to send your waiting changes. They are safe on this device." }); return snapshot(); }
         S.needsLogin = false; S.locked = false;
         if (crypto.enabled && !(await crypto.isUnlocked(S.fingerprint))) { setStatus("failed", { locked: true, error: "Enter your password to unlock this device so waiting changes can be sent." }); return snapshot(); }
         var all = await refreshCounts();
         var due = all.filter(function (e) { return e.userFp === S.fingerprint && e.state === "pending" && !e.superseded && (opts.manual || e.nextAt <= now()); });
-        if (!due.length) { setStatus(S.failed || S.conflicts ? "failed" : "online", { error: S.failed ? "Some changes failed - see the Sync Center." : (S.conflicts ? "Some changes need administrator review." : "") }); return snapshot(); }
+        if (!due.length) {                                   // nothing to send right now: finished, or waiting for a retry time
+          settle();
+          var waits = all.filter(function (e) { return e.userFp === S.fingerprint && e.state === "pending" && !e.superseded; }).map(function (e) { return e.nextAt || 0; });
+          if (waits.length) schedule(Math.max(1000, Math.min.apply(null, waits) - now()));
+          return snapshot();
+        }
         var more = 0, size = BATCH[S.network] || BATCH.unknown;
         if (!opts.all && due.length > size) { more = due.length - size; due = due.slice(0, size); }   // the rest follows after a short pause
-        var done = 0, okN = 0, failN = 0, confN = 0, retryN = 0;
-        setStatus("syncing", { progress: { done: 0, total: due.length }, error: "" });
+        var done = 0, okN = 0, failN = 0, confN = 0, retryN = 0, dropped = false;
+        S.cycleSent = S.cycleSent || 0;
+        setStatus("syncing", { progress: { done: S.cycleSent, total: S.cycleSent + S.pending }, error: "" });
         for (var i = 0; i < due.length; i++) {
           var fresh = (await store.all()).filter(function (x) { return x.id === due[i].id; })[0];
           if (!fresh || fresh.state !== "pending" || fresh.superseded) { done += 1; continue; }     // removed or replaced since the list was taken
@@ -570,7 +590,7 @@
             }
             if (cur && (cur.superseded || (cur.rev || 0) === sentRev)) await store.del(e.id);          // delete ONLY what was actually delivered (a superseded entry's newer edit has its own id)
             else if (cur) { cur.inflight = false; await store.put(cur); }                              // same id but the payload changed while sending: keep the NEW payload
-            okN += 1; S.synced += 1;
+            okN += 1; S.synced += 1; S.cycleSent += 1;
           } else if (!cur) {
             done += 1; continue;                                                                      // the entry was discarded while in flight: do not bring it back
           } else if (cur.superseded && res.kind === "retry") {
@@ -582,22 +602,24 @@
             else if (res.kind === "failed") { if (live) { cur.state = "failed"; cur.error = res.error; failN += 1; } }
             else {
               cur.error = res.error;
-              if (cur.attempts >= MAX_AUTO_ATTEMPTS) { cur.state = "failed"; cur.error += " - gave up after " + cur.attempts + " tries. Use Retry."; failN += 1; }
+              /* only real answers from the server count towards giving up: a lost connection or a signed-out session is not a failure */
+              if (!res.temporary) cur.refused = (cur.refused || 0) + 1;
+              if ((cur.refused || 0) >= MAX_AUTO_ATTEMPTS) { cur.state = "failed"; cur.error += " - gave up after " + cur.attempts + " tries. Use Retry."; failN += 1; }
               else { cur.nextAt = now() + backoffFor(cur.attempts, res.retryAfter); retryN += 1; }
             }
             await store.put(cur);
-            if (res.kind === "retry" && res.error === "Network error") { break; }                      // the link dropped again: stop, keep order, try later
+            if (res.kind === "retry" && res.error === "Network error") { dropped = true; break; }                      // the link dropped again: stop, keep order, try later
           }
-          done += 1; S.progress = { done: done, total: due.length }; emit("status", snapshot());
+          done += 1; await refreshCounts(); S.progress = { done: S.cycleSent, total: S.cycleSent + S.pending }; emit("status", snapshot());
         }
         await refreshCounts();
-        var finished = !retryN && !failN && !confN && !more;
         if (okN) { S.lastSync = new Date(now()).toISOString(); await store.metaSet("lastSync", S.lastSync); }
-        setStatus(finished ? "completed" : "failed", { error: finished ? "" : (failN ? "Some changes failed - see the Sync Center." : (confN ? "Some changes need administrator review." : (more && !retryN ? "" : "Will retry automatically."))) });
+        S.progress = { done: S.cycleSent, total: S.cycleSent + S.pending };
+        if (dropped) await checkConnection();                // shows Offline at once if the link really is gone
+        settle(retryN ? "Will retry automatically." : "");
         try { await fetchFn("/api/sync/report", { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json", "X-CSRF-Token": info.csrf },
           body: JSON.stringify({ device_id: S.deviceId, synced: okN, failed: failN, conflicts: confN }) }); } catch (x) {}
-        if (retryN) schedule(); else if (more) schedule(S.network === "weak" ? 5000 : 1000);
-        if (finished) { var t = setTimeout(function () { if (S.status === "completed") setStatus("online"); }, 5000); if (t && t.unref) t.unref(); }
+        if (retryN) schedule(); else if (more || S.pending) schedule(S.network === "weak" ? 5000 : 1000);
         return snapshot();
       } finally {
         if (haveLease) { try { await store.release("sync", owner); } catch (x) {} }

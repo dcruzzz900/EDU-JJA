@@ -25,6 +25,18 @@
   }
   var LABEL = { online: "Online", offline: "Offline", syncing: "Synchronizing…", completed: "Sync Completed", failed: "Sync Failed" };
 
+  function tasks(n) { return n + (n === 1 ? " task" : " tasks"); }
+  /* what the header and the Sync Center say; n is always what is left in the whole queue, never just the current batch */
+  function statusText(s) {
+    var n = s.pending || 0, attention = (s.failed || 0) + (s.conflicts || 0);
+    if (s.status === "syncing") return n ? "Sync in progress: " + tasks(n) + " pending" : "Sync in progress";
+    if (s.status === "completed") return "All data synchronized successfully";
+    if (s.status === "failed" && s.needsLogin) return "Sign in to continue synchronizing";
+    if (s.status === "failed" && s.locked) return "Unlock this device to continue synchronizing";
+    if (s.status === "failed" && !attention) return "Online";
+    return LABEL[s.status] || "Online";
+  }
+
   /* ---------- service worker ---------- */
   function swSend(msg) {
     if (!("serviceWorker" in navigator)) return;
@@ -88,10 +100,10 @@
   }
   function render(s) {
     ensureChip(); if (!chip) return;                       // V117: every header has the chip (student, parent, Super Admin too), signed in for offline use or not
-    var st = s.status, text = LABEL[st] || "Online";
-    if (st === "syncing" && s.progress && s.progress.total) text += " " + s.progress.done + "/" + s.progress.total;
+    var st = s.status, text = statusText(s);
     var sub = [];
-    if (s.pending && st !== "syncing") sub.push(s.pending + " pending");
+    if (s.pending && st !== "syncing") sub.push(tasks(s.pending) + " waiting");
+    if (s.failed) sub.push(s.failed + " could not be sent");
     if (s.conflicts) sub.push(s.conflicts + " need review");
     if (s.quality === "limited" && st !== "syncing" && st !== "failed") { st = "limited"; text = "Limited connection"; }
     document.documentElement.setAttribute("data-sh-network", s.network || "unknown");
@@ -241,7 +253,7 @@
   function renderCenter(s) {
     var root = document.querySelector("[data-sync-center]"); if (!root) return;
     function set(k, v) { var el = root.querySelector('[data-k="' + k + '"]'); if (el) el.textContent = v; }
-    set("status", LABEL[s.status] || s.status); set("connection", s.online ? "Connected to the school server" : "No connection to the school server");
+    set("status", statusText(s)); set("connection", s.online ? "Connected to the school server" : "No connection to the school server");
     set("pending", s.pending); set("failed", s.failed); set("conflicts", s.conflicts); set("synced", s.synced);
     set("last", s.lastSync ? new Date(s.lastSync).toLocaleString() : "Never"); set("error", s.error || "None");
     set("enc", s.encrypted ? "Queued changes are encrypted on this device" : "This browser cannot encrypt local data (use HTTPS or localhost)");
