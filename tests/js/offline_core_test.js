@@ -76,7 +76,7 @@ const score = (n, ca1) => ({ method: "POST", url: "/api/scores/1/1/row", kind: "
     sv.fetch = async (u, i) => { if (/scores/.test(u) && ++calls === 1) throw new TypeError("dropped"); return orig(u, i); };
     const c2 = createCore({ store: core._store, crypto: makeCrypto(SUB, core._store, FAST), fetch: (u, i) => sv.fetch(u, i), now: () => sv.clock, uuid: () => "x" + Math.random().toString(16).slice(2, 12) });
     await c2.init(); await c2.syncNow();
-    assert.strictEqual(c2.state().pending, 2, "nothing lost"); assert.strictEqual(c2.state().status, "failed");
+    assert.strictEqual(c2.state().pending, 2, "nothing lost"); assert.strictEqual(c2.state().status, "syncing", "a dropped link is not a failure");
     sv.clock += 3000; await c2.syncNow(); assert.strictEqual(c2.state().pending, 0, "recovered once the back-off passed"); assert.strictEqual(c2.state().status, "completed");
   });
   await t("5xx is retried with back-off, and gives up to 'Failed' after the attempt limit (never dropped)", async () => {
