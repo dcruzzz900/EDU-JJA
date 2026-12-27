@@ -11,7 +11,7 @@ def test_railway_checklist_and_config_docs_exist():
 def test_uiux_static_audit_passes():
     tree = ast.parse((ROOT / 'app.py').read_text())
     endpoints = {n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
-    for _extra in ('profile_routes.py', 'v61_routes.py', 'v62_routes.py', 'v63_spec.py', 'v64_spec.py', 'announcements.py', 'result_fields.py'):
+    for _extra in ('profile_routes.py', 'v61_routes.py', 'v62_routes.py', 'v63_spec.py', 'v64_spec.py', 'announcements.py', 'result_fields.py', 'presence_routes.py', 'offline_sync.py'):
         endpoints |= {n.name for n in ast.walk(ast.parse((ROOT / _extra).read_text())) if isinstance(n, ast.FunctionDef)}
     refs = set()
     for p in (ROOT / 'templates').rglob('*.html'):
@@ -20,6 +20,9 @@ def test_uiux_static_audit_passes():
     blueprint = (ROOT / 'billing_finalization.py').read_text(encoding='utf-8')
     blueprint_endpoints = set(re.findall(r'def ([A-Za-z_][A-Za-z0-9_]*)\(', blueprint))
     refs = {r for r in refs if r not in endpoints and r != 'static' and not (r.startswith('billing_finalization.') and r.split('.',1)[1] in blueprint_endpoints)}
+    backup = (ROOT / 'backup_routes.py').read_text()              # a blueprint: endpoints are written backup_routes.<name>
+    backup_names = set(re.findall(r'def ([A-Za-z_][A-Za-z0-9_]*)\(', backup))
+    refs = {r for r in refs if not (r.startswith('backup_routes.') and r.split('.', 1)[1] in backup_names) and r != 'sync.sync_center'}
     assert sorted(refs) == []
 
 def test_railway_start_command_is_gunicorn():

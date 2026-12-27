@@ -101,8 +101,11 @@ class GuardUnitTests(unittest.TestCase):
     def test_vanished_database_is_not_silently_recreated(self):
         db = os.path.join(self.mount, "school.db")
         env = self.env()
-        ps.assert_safe_to_initialise(self.mount, db, env)                      # first boot: fine
-        Path(db).write_bytes(b"x")
+        with self.assertRaisesRegex(ps.PersistentStorageError, "Refusing to silently create"):
+            ps.assert_safe_to_initialise(self.mount, db, env)                  # a new install must be declared
+        ps.assert_safe_to_initialise(self.mount, db, dict(env, ALLOW_DB_REINIT="1"))
+        import sqlite3
+        con = sqlite3.connect(db); con.execute("CREATE TABLE t(x)"); con.commit(); con.close()      # a real database file
         ps.record_initialised(self.mount, db, tables=5, env=env)
         ps.assert_safe_to_initialise(self.mount, db, env)                      # db present: fine
         os.remove(db)
