@@ -419,7 +419,7 @@ def _register_routes():
                 except OSError:
                     continue
                 rel = os.path.relpath(full, root).replace(os.sep, "/")
-                urls.append("/static/" + rel)
+                urls.append(url_for("static", filename=rel))      # carries the content version
         resp = jsonify({"files": sorted(urls)})
         resp.headers["Cache-Control"] = "no-store"
         return resp

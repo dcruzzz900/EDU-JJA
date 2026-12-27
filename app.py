@@ -1,6 +1,6 @@
 from flask import (
     Flask, render_template, request, redirect, url_for, session, flash,
-    send_file, send_from_directory, g, jsonify, make_response, got_request_exception,
+    send_file, send_from_directory, g, jsonify, make_response, got_request_exception, abort,
 )
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
@@ -12,6 +12,9 @@ import csv_import as csvi
 import serial_numbers
 import perf_monitor
 import pdf_batches
+import http_cache
+import config_check
+import screen_media
 import signature_render
 import sqlite3
 import io
@@ -237,16 +240,45 @@ def enqueue_pdf_job(kind, filename, back_url=None, simple=False):
     return redirect(url_for("pdf_job_page", **page_args))
 
 
+def enqueue_email_job(class_id, term, back_url):
+    """Queue "e-mail this class's results". One waiting or running job per person, class and term."""
+    store, _local = _pdf_job_runtime()
+    try:
+        job = store.create(kind="email_results", school_id=current_school_id(), user_id=session.get("user_id"),
+                           filename=f"{term['session_name']} {term['name']}", path=url_for("email_class_results", class_id=class_id),
+                           session=_pdf_session_copy())
+    except _pdf_jobs.TooManyJobs as exc:
+        flash(f"{exc} Please wait for one to finish, then try again.", "error")
+        return redirect(back_url)
+    _wake_pdf_consumer()
+    return redirect(url_for("pdf_job_page", job_id=job["id"], back=back_url))
+
+
 def render_pdf_job(job):
     """Produce a queued PDF by replaying the normal download request with the requester's session, so login, tenant,
     class-access and download-permission checks all run again at render time and the output is the normal download."""
     store, _local = _pdf_job_runtime()
+    emailing = job.get("kind") == "email_results"
     holder = {"job_id": job["id"], "parts_dir": store.dir,
+              "sent": lambda: store.sent_list(job["id"]), "mark_sent": lambda item: store.mark_sent(job["id"], item),
               "progress": lambda done, total: store.update(job["id"], progress={"done": done, "total": total})}
     client = app.test_client()
     base = "https://localhost"                   # the session cookie is Secure in production
     with client.session_transaction(base_url=base) as s:
         s.update(job["session"] or {})
+    if emailing:                                 # replay the button press, with the same permission checks
+        token = secrets.token_hex(32)
+        with client.session_transaction(base_url=base) as s:
+            s["_csrf_token"] = token
+        response = client.post(job["path"], base_url=base, data={"csrf_token": token}, environ_overrides={PDF_RENDER_MARK: holder})
+        summary = response.get_json(silent=True) if response.status_code == 200 else None
+        if not summary:
+            raise _pdf_jobs.JobMessage(holder.get("error") or "The results could not be sent. Your access may have changed, "
+                                                              "or the results are no longer published.")
+        if summary["failed"]:
+            raise _pdf_jobs.JobMessage(f"Sent {summary['sent']}. {summary['failed']} could not be sent. "
+                                       "Check Email Settings, then press Try again: only the unsent ones are sent.")
+        return summary
     response = client.get(job["path"], base_url=base, environ_overrides={PDF_RENDER_MARK: holder})
     data = response.get_data()
     if response.status_code == 200 and response.mimetype == "application/pdf":
@@ -329,7 +361,9 @@ def _stored_path(namespace, filename):
     """A readable path for PDF/print code (real file locally, short-lived copy for R2) or None."""
     return fs_access.path_for(STORAGE, namespace, filename) if filename else None
 
-perf_monitor.init(app)          # registered first, so its timer covers the other request hooks
+http_cache.init(app)
+perf_monitor.init(app)
+config_check.log_at_startup(app.logger)          # registered first, so its timer covers the other request hooks
 
 # Trust one reverse-proxy hop for the real client IP (X-Forwarded-For),
 # since PythonAnywhere — and most hosts — put the app behind a proxy.
@@ -498,6 +532,28 @@ def _gzip_response(response):
     etag, _weak = response.get_etag()
     if etag:
         response.set_etag(etag, weak=True)
+    return response
+
+
+# ---------- offline refresh: send a saved page again only if it changed ----------
+_PAGE_CLOCK = re.compile(rb'data-now="\d+"')              # the only part of an unchanged page that differs between two loads
+
+
+def page_mark(body):
+    """Fingerprint of a page without its clock stamp. static/service-worker.js (pageMark) computes the same value."""
+    return hashlib.sha256(_PAGE_CLOCK.sub(b'data-now=""', body)).hexdigest()[:32]
+
+
+@app.after_request
+def _unchanged_offline_page(response):
+    have = request.headers.get("X-SH-Have")
+    if (not have or request.headers.get("X-SH-Prepare") != "1" or request.method != "GET" or response.status_code != 200
+            or response.mimetype != "text/html" or response.is_streamed or have != page_mark(response.get_data())):
+        return response
+    response.status_code = 204
+    response.set_data(b"")
+    response.headers["X-SH-Same"] = "1"
+    response.headers["X-SH-Now"] = str(int(time.time() * 1000))
     return response
 
 
@@ -1570,6 +1626,10 @@ def _guard_result_downloads():
     """Backend enforcement: a hidden button is not security, so every download/print route is checked here before its view runs."""
     if request.endpoint not in RESULT_DOWNLOAD_ENDPOINTS or "user_id" not in session:
         return None                                     # not a result download, or no staff session (login_required deals with that)
+    if request.endpoint in ("pdf_job_page", "pdf_job_status", "pdf_job_retry"):
+        job = _owned_pdf_job((request.view_args or {}).get("job_id", ""))
+        if job and job.get("kind") == "email_results":
+            return None          # progress of an e-mail task, not a download; the task repeats the e-mail route's own checks
     if result_downloads_allowed():
         return None
     app.logger.warning("result download blocked: user=%s role=%s school=%s endpoint=%s", session.get("user_id"), session.get("role"),
@@ -2746,6 +2806,11 @@ def _fail_grade(conn, school_id):
 
 
 def class_term_result_stats(conn, school_id, class_id, term_id):
+    return dict(_memo(("class_stats", school_id, class_id, term_id),
+                      lambda: _compute_class_term_stats(conn, school_id, class_id, term_id)))
+
+
+def _compute_class_term_stats(conn, school_id, class_id, term_id):
     """Per-class, per-term academic performance summary for dashboard analytics. Reuses the
     same subject-score totalling (compute_total) and the same "Overall Grade" classification
     (grade_for on the student's average, exactly as build_broadsheet_data/the result sheet
@@ -2762,7 +2827,9 @@ def class_term_result_stats(conn, school_id, class_id, term_id):
         "SELECT s.id FROM students s LEFT JOIN enrollments e ON e.student_id=s.id AND e.session_id=? "
         "WHERE COALESCE(e.class_id, s.class_id)=? AND s.is_active=1", (session_id, class_id)
     ).fetchall()
-    fail_grade = _fail_grade(conn, school_id)
+    fail_grade = _memo(("fail_grade", school_id), lambda: _fail_grade(conn, school_id))
+    bands = load_grade_bands(conn, school_id)
+    scores = load_scores(conn, [r["id"] for r in students], subject_ids, [term_id])
 
     assessed = passed = failed = 0
     score_sum = 0.0
@@ -2770,10 +2837,7 @@ def class_term_result_stats(conn, school_id, class_id, term_id):
         total = 0.0
         count = 0
         for subj_id in subject_ids:
-            sc = conn.execute(
-                "SELECT ca1,ca2,ca3,exam FROM scores WHERE student_id=? AND subject_id=? AND term_id=?",
-                (st["id"], subj_id, term_id)
-            ).fetchone()
+            sc = scores.get((st["id"], subj_id, term_id))
             if sc:
                 total += compute_total(sc["ca1"], sc["ca2"], sc["exam"], sc["ca3"])
                 count += 1
@@ -2782,7 +2846,7 @@ def class_term_result_stats(conn, school_id, class_id, term_id):
         assessed += 1
         average = total / count
         score_sum += average
-        grade, _ = grade_for(average, conn, school_id)
+        grade, _ = grade_from_bands(bands, average)
         if fail_grade is not None and grade == fail_grade:
             failed += 1
         else:
@@ -3290,8 +3354,18 @@ def staff_statistics(conn, school_id):
             "male_pct": pct(male), "female_pct": pct(female)}
 
 
+def cached_reads(view):
+    """For read-only statistics pages: each class and term is calculated once per request."""
+    @wraps(view)
+    def wrapper(*args, **kwargs):
+        with reuse_calculations({}):
+            return view(*args, **kwargs)
+    return wrapper
+
+
 @app.route("/admin/analytics")
 @login_required("admin", "sub_admin")
+@cached_reads
 def admin_analytics():
     """V105: the analytics that used to sit on the admin dashboard (result performance trend, high/low performing classes,
     attendance trend, enrolment by class, top students, plan usage) now live here, so nothing was lost when the dashboard
@@ -3578,9 +3652,10 @@ def admin_dashboard_extras(conn, school_id, term, ov):
             "JOIN class_subjects cs ON cs.class_id=c.id "
             "JOIN scores sc ON sc.student_id=s.id AND sc.subject_id=cs.subject_id AND sc.term_id=? "
             "WHERE c.school_id=? AND s.is_active=1 GROUP BY s.id", (term["id"], school_id)).fetchall()
+        bands = load_grade_bands(conn, school_id)
         for r in rows:
             avg = float(r["avg_total"] or 0)
-            g, _ = grade_for(avg, conn, school_id)
+            g, _ = grade_from_bands(bands, avg)
             assessed += 1
             dist[g] = dist.get(g, 0) + 1
             top.append({"name": f"{r['last_name']} {r['first_name']}".strip(), "class": r["class_name"], "avg": round(avg, 1)})
@@ -3741,6 +3816,7 @@ def teacher_dashboard_extras(conn, school_id, term, class_ids, assignments, clas
 
 @app.route("/dashboard")
 @login_required()
+@cached_reads
 def dashboard():
     # One UI: staff work in the app (/app), which reads and writes the copy of the
     # school's data on the device and syncs it automatically — the same screens
@@ -3907,6 +3983,7 @@ def dashboard_filter_cfg(selected_term):
 
 @app.route("/api/dashboard/analytics")
 @login_required()
+@cached_reads
 def api_dashboard_analytics():
     """V106: JSON behind the React term / class filter on the Chart.js dashboards. Same helpers and the same scoping as the
     server-rendered dashboards (school from the session; a class outside this user's visible classes is refused), so a filter
@@ -5492,6 +5569,7 @@ def parent_result(student_id,term_id):
     if not child or not term or not result_class_published(conn, current_school_id(), cls_for_term, term_id):
         conn.close(); flash("That published result is not available.","error"); return redirect(url_for("parent_children_page"))
     data=build_result_data(conn,student_id,term_id); conn.close()
+    data["rs"] = screen_sheet(data.get("rs"))
     return render_template("parent_result.html",child=child,term=term,student_full_name=student_full_name,**data)
 
 @app.route("/parent/children/<int:student_id>/result/<int:term_id>/pdf")
@@ -8674,11 +8752,26 @@ def email_class_results(class_id):
         "SELECT * FROM students WHERE class_id=? AND is_active=1 ORDER BY last_name", (class_id,)
     ).fetchall()
 
-    sent, skipped = 0, 0
+    job = request.environ.get(PDF_RENDER_MARK)       # set when the background worker is doing the sending
+    addressed = sum(1 for st in students if st["parent_email"])
+    minimum = _pdf_jobs._int_env(os.environ, "EMAIL_BACKGROUND_MIN", 10, 0, 1000)
+    if job is None and minimum and addressed >= minimum:        # too many to send while the browser waits
+        conn.close()
+        if not school or not school["smtp_host"] or not school["smtp_from_email"]:
+            flash("Email hasn't been set up yet. Ask your admin to configure it under Setup → Email Settings.", "error")
+            return redirect(url_for("broadsheet", class_id=class_id))
+        return enqueue_email_job(class_id, term, url_for("broadsheet", class_id=class_id))
+
+    sent, skipped, failed, done = 0, 0, 0, 0
+    already = job["sent"]() if job else set()
     calculated = {}                                  # one class calculation shared by every e-mailed result
     for st in students:
         if not st["parent_email"]:
             skipped += 1
+            continue
+        if st["id"] in already:                      # sent before a restart or a retry
+            sent += 1
+            done += 1
             continue
         with reuse_calculations(calculated):
             data = build_result_data(conn, st["id"], term["id"])
@@ -8693,11 +8786,19 @@ def email_class_results(class_id):
             attachment_bytes=pdf_buf.getvalue(),
             attachment_filename=f"result_{st['admission_no']}.pdf".replace("/", "-"),
         )
+        done += 1
         if ok:
             sent += 1
+            if job:
+                job["mark_sent"](st["id"])           # recorded at once: at most one repeat if the server dies right here
         else:
             skipped += 1
+            failed += 1
+        if job:
+            job["progress"](done, addressed)
     conn.close()
+    if job is not None:
+        return jsonify({"sent": sent, "failed": failed, "no_email": skipped - failed})
     flash(f"Emailed {sent} result(s). {skipped} skipped (no parent email on file, or sending failed).",
           "success" if sent else "error")
     return redirect(url_for("broadsheet", class_id=class_id))
@@ -8747,6 +8848,37 @@ def ordinal_text(n):
 
 
 app.jinja_env.globals["ordinal_text"] = ordinal_text
+
+
+def screen_sheet(rs):
+    """Result settings for an ON-SCREEN page: images as links. The silent offline download keeps them embedded, so a page
+    saved before it was ever opened still shows its logo and signatures without a connection."""
+    if not rs or request.headers.get("X-SH-Prepare") == "1":
+        return rs
+    return screen_media.externalise(rs, data_dir=INSTANCE_DIR, school_id=current_school_id(),
+                                    url_for_name=lambda name: url_for("screen_media_file", name=name))
+
+
+@app.route("/screen-media/<name>")
+def screen_media_file(name):
+    """Goes through the same account checks as the pages (deactivated accounts are refused), for this school only.
+    The name is the hash of the content, so it cannot be guessed."""
+    def send():
+        found = screen_media.read(INSTANCE_DIR, session["school_id"], name) if session.get("school_id") else None
+        if not found:
+            abort(404)
+        response = make_response(found[0])
+        response.mimetype = found[1]
+        response.headers["Cache-Control"] = "private, max-age=31536000, immutable"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        return response
+    if session.get("user_id"):
+        return login_required()(send)()
+    if session.get("student_id"):
+        return student_login_required(send)()
+    if session.get("parent_id"):
+        return parent_login_required(send)()
+    abort(404)
 
 
 def result_sheet_settings(conn, school_id, cfg_override=None, logo_url=None):
@@ -9160,6 +9292,7 @@ def result(student_id):
         if items:
             rating_groups.append({"label": d["label"], "items": items})
     conn.close()
+    data["rs"] = screen_sheet(data.get("rs"))
     return render_template(
         "result.html", term=term, all_traits=all_traits, student_full_name=student_full_name,
         all_terms=all_terms, rating_groups=rating_groups, can_teacher_comment=can_teacher_comment_flag,
@@ -9246,7 +9379,7 @@ def cumulative_result(student_id):
     conn.close()
     return render_template(
         "cumulative_result.html", academic_session=session_row, all_sessions=all_sessions,
-        student_full_name=student_full_name, selected_term=selected_term, session_terms=session_terms, rs=rs,
+        student_full_name=student_full_name, selected_term=selected_term, session_terms=session_terms, rs=screen_sheet(rs),
         print_url=url_for("cumulative_result_print", student_id=student_id, session_id=session_row["id"],
                           term_id=selected_term["id"] if selected_term else None),
         **data
@@ -9362,7 +9495,7 @@ def parent_cumulative_result(student_id):
         ).fetchall()
         return render_template(
             "parent_cumulative_result.html", academic_session=session_row, all_sessions=all_sessions, child=child,
-            student_full_name=student_full_name, selected_term=selected_term, session_terms=session_terms, rs=rs,
+            student_full_name=student_full_name, selected_term=selected_term, session_terms=session_terms, rs=screen_sheet(rs),
             **data
         )
     finally:
@@ -10869,6 +11002,7 @@ def student_result(term_id):
         "SELECT * FROM skill_traits WHERE school_id=? ORDER BY category, name", (session["school_id"],)
     ).fetchall()
     conn.close()
+    data["rs"] = screen_sheet(data.get("rs"))
     return render_template(
         "student_result.html", term=term, student_full_name=student_full_name, all_traits=all_traits, **data
     )
@@ -10936,7 +11070,7 @@ def student_cumulative_result():
         ).fetchall()
         return render_template(
             "student_cumulative_result.html", academic_session=session_row, all_sessions=all_sessions,
-            student_full_name=student_full_name, selected_term=selected_term, session_terms=session_terms, rs=rs,
+            student_full_name=student_full_name, selected_term=selected_term, session_terms=session_terms, rs=screen_sheet(rs),
             **data
         )
     finally:
@@ -12869,6 +13003,11 @@ def _ai_rows(conn,student_id,term_id):
 def _att(conn,student_id,term_id):
     r=conn.execute("SELECT COUNT(*) n,SUM(CASE WHEN status='present' THEN 1 ELSE 0 END) p FROM attendance_records WHERE student_id=? AND term_id=?",(student_id,term_id)).fetchone(); return (r["p"] or 0)/(r["n"] or 1)*100 if r["n"] else None
 
+def _att_by_student(conn,term_id):
+    """_att() for every student of a term in one query."""
+    rows=conn.execute("SELECT student_id,COUNT(*) n,SUM(CASE WHEN status='present' THEN 1 ELSE 0 END) p FROM attendance_records WHERE term_id=? GROUP BY student_id",(term_id,)).fetchall()
+    return {r["student_id"]:(r["p"] or 0)/r["n"]*100 for r in rows}
+
 def _prev_term(conn,term):
     return conn.execute("SELECT t.*,s.name session_name FROM terms t JOIN sessions s ON s.id=t.session_id WHERE t.session_id=? AND t.id<? ORDER BY t.id DESC LIMIT 1",(term["session_id"],term["id"])).fetchone() if term else None
 
@@ -13081,18 +13220,21 @@ def ai_comments():
 def ai_alerts():
     conn=get_db(); sid=current_school_id(); term=current_term(conn); alerts=[]
     if term:
-        q="SELECT st.id,st.first_name,st.last_name,c.name class_name,AVG(sc.ca1+sc.ca2+sc.exam) avg_score FROM students st JOIN classes c ON c.id=st.class_id LEFT JOIN scores sc ON sc.student_id=st.id AND sc.term_id=? WHERE c.school_id=? AND st.is_active=1"; params=[term["id"],sid]
+        # "+sc.term_id" keeps SQLite on the per-student scores index (otherwise it scans the whole term for every student)
+        q="SELECT st.id,st.first_name,st.last_name,c.name class_name,AVG(sc.ca1+sc.ca2+COALESCE(sc.ca3,0)+sc.exam) avg_score FROM students st JOIN classes c ON c.id=st.class_id LEFT JOIN scores sc ON sc.student_id=st.id AND +sc.term_id=? WHERE c.school_id=? AND st.is_active=1"; params=[term["id"],sid]
         if session.get("role")=="teacher" and not can_view_all_results(session.get("role"),session.get("position")):
             ids=get_accessible_class_ids(conn,session.get("role"),session.get("position"),session["user_id"]); ids=[] if ids == "all" else ids; q += (" AND c.id IN ("+",".join("?"*len(ids))+")" if ids else " AND 1=0"); params += ids
         rows=conn.execute(q+" GROUP BY st.id",tuple(params)).fetchall(); prev=_prev_term(conn,term)
+        previous={r["student_id"]:r["avg"] for r in conn.execute("SELECT student_id,AVG(ca1+ca2+COALESCE(ca3,0)+exam) avg FROM scores WHERE term_id=? GROUP BY student_id",(prev["id"],)).fetchall()} if prev else {}
+        attendance=_att_by_student(conn,term["id"])
         for r in rows:
             if r["avg_score"] is None: continue
             reasons=[]
             if r["avg_score"]<40: reasons.append("Average below 40%")
             if prev:
-                p=conn.execute("SELECT AVG(ca1+ca2+exam) avg FROM scores WHERE student_id=? AND term_id=?",(r["id"],prev["id"])).fetchone()["avg"]
+                p=previous.get(r["id"])
                 if p is not None and r["avg_score"]-p<=-10: reasons.append(f"Down {abs(r['avg_score']-p):.1f} points")
-            att=_att(conn,r["id"],term["id"]);
+            att=attendance.get(r["id"])
             if att is not None and att<75: reasons.append(f"Attendance {att:.0f}%")
             if reasons: alerts.append({"student":r,"reasons":reasons})
     conn.close(); return render_template("ai_alerts.html",alerts=alerts,term=term)
@@ -13117,28 +13259,28 @@ def ai_result_assistant():
                 import re as _re
                 m=_re.search(r"below\s+(\d+(?:\.\d+)?)",q); threshold=float(m.group(1)) if m else 40.0
                 subject="mathematics" if "mathematics" in q or "math" in q else None
-                sql="SELECT st.first_name,st.last_name,c.name class_name,sub.name subject_name,(sc.ca1+sc.ca2+sc.exam) score FROM scores sc JOIN students st ON st.id=sc.student_id JOIN classes c ON c.id=st.class_id JOIN subjects sub ON sub.id=sc.subject_id WHERE c.school_id=? AND sc.term_id=? AND (sc.ca1+sc.ca2+sc.exam)<?"; params=[sid,term["id"],threshold]
+                sql="SELECT st.first_name,st.last_name,c.name class_name,sub.name subject_name,(sc.ca1+sc.ca2+COALESCE(sc.ca3,0)+sc.exam) score FROM scores sc JOIN students st ON st.id=sc.student_id JOIN classes c ON c.id=st.class_id JOIN subjects sub ON sub.id=sc.subject_id WHERE c.school_id=? AND sc.term_id=? AND (sc.ca1+sc.ca2+COALESCE(sc.ca3,0)+sc.exam)<?"; params=[sid,term["id"],threshold]
                 if subject: sql+=" AND lower(sub.name)=?"; params.append(subject)
                 sql+=cf+" ORDER BY score"; params+=cp; rows=conn.execute(sql,tuple(params)).fetchall()
                 answer=[f"{r['first_name']} {r['last_name']} ({r['class_name']}) — {r['subject_name']}: {r['score']:.1f}%" for r in rows] or [f"No students scored below {threshold:g}% for that query."]
             elif "poor" in q and "subject" in q:
-                sql="SELECT sub.name subject_name,AVG(sc.ca1+sc.ca2+sc.exam) avg_score FROM scores sc JOIN subjects sub ON sub.id=sc.subject_id JOIN students st ON st.id=sc.student_id JOIN classes c ON c.id=st.class_id WHERE c.school_id=? AND sc.term_id=?"; params=[sid,term["id"]]; sql+=cf+" GROUP BY sub.id ORDER BY avg_score LIMIT 10"; params+=cp; rows=conn.execute(sql,tuple(params)).fetchall(); answer=[f"{r['subject_name']} — {r['avg_score']:.1f}% average" for r in rows] or ["No subject results are available."]
+                sql="SELECT sub.name subject_name,AVG(sc.ca1+sc.ca2+COALESCE(sc.ca3,0)+sc.exam) avg_score FROM scores sc JOIN subjects sub ON sub.id=sc.subject_id JOIN students st ON st.id=sc.student_id JOIN classes c ON c.id=st.class_id WHERE c.school_id=? AND sc.term_id=?"; params=[sid,term["id"]]; sql+=cf+" GROUP BY sub.id ORDER BY avg_score LIMIT 10"; params+=cp; rows=conn.execute(sql,tuple(params)).fetchall(); answer=[f"{r['subject_name']} — {r['avg_score']:.1f}% average" for r in rows] or ["No subject results are available."]
             elif "class" in q and "improv" in q:
                 prev=_prev_term(conn,term)
                 if not prev: answer=["There is no previous term to compare."]
                 else:
-                    sql="SELECT c.name class_name,AVG(sc.ca1+sc.ca2+sc.exam) current_avg FROM scores sc JOIN students st ON st.id=sc.student_id JOIN classes c ON c.id=st.class_id WHERE c.school_id=? AND sc.term_id=?"; params=[sid,term["id"]]; sql+=cf+" GROUP BY c.id"; params+=cp; current=conn.execute(sql,tuple(params)).fetchall(); answer=[]
+                    sql="SELECT c.name class_name,AVG(sc.ca1+sc.ca2+COALESCE(sc.ca3,0)+sc.exam) current_avg FROM scores sc JOIN students st ON st.id=sc.student_id JOIN classes c ON c.id=st.class_id WHERE c.school_id=? AND sc.term_id=?"; params=[sid,term["id"]]; sql+=cf+" GROUP BY c.id"; params+=cp; current=conn.execute(sql,tuple(params)).fetchall(); answer=[]
                     for r in current:
-                        pr=conn.execute("SELECT AVG(sc.ca1+sc.ca2+sc.exam) avg FROM scores sc JOIN students st ON st.id=sc.student_id WHERE st.class_id=(SELECT id FROM classes WHERE school_id=? AND name=? LIMIT 1) AND sc.term_id=?",(sid,r["class_name"],prev["id"])).fetchone()["avg"]
+                        pr=conn.execute("SELECT AVG(sc.ca1+sc.ca2+COALESCE(sc.ca3,0)+sc.exam) avg FROM scores sc JOIN students st ON st.id=sc.student_id WHERE st.class_id=(SELECT id FROM classes WHERE school_id=? AND name=? LIMIT 1) AND sc.term_id=?",(sid,r["class_name"],prev["id"])).fetchone()["avg"]
                         if pr is not None: answer.append(f"{r['class_name']} — {r['current_avg']-pr:+.1f} points ({r['current_avg']:.1f}% vs {pr:.1f}%).")
                     answer=answer or ["No comparable class data is available."]
             elif "declin" in q or "drop" in q:
                 prev=_prev_term(conn,term)
                 if not prev: answer=["There is no previous term to compare."]
                 else:
-                    sql="SELECT st.id,st.first_name,st.last_name,c.name class_name,AVG(sc.ca1+sc.ca2+sc.exam) current_avg FROM scores sc JOIN students st ON st.id=sc.student_id JOIN classes c ON c.id=st.class_id WHERE c.school_id=? AND sc.term_id=?"; params=[sid,term["id"]]; sql+=cf+" GROUP BY st.id"; params+=cp; rows=conn.execute(sql,tuple(params)).fetchall(); answer=[]
+                    sql="SELECT st.id,st.first_name,st.last_name,c.name class_name,AVG(sc.ca1+sc.ca2+COALESCE(sc.ca3,0)+sc.exam) current_avg FROM scores sc JOIN students st ON st.id=sc.student_id JOIN classes c ON c.id=st.class_id WHERE c.school_id=? AND sc.term_id=?"; params=[sid,term["id"]]; sql+=cf+" GROUP BY st.id"; params+=cp; rows=conn.execute(sql,tuple(params)).fetchall(); answer=[]
                     for r in rows:
-                        pr=conn.execute("SELECT AVG(ca1+ca2+exam) avg FROM scores WHERE student_id=? AND term_id=?",(r["id"],prev["id"])).fetchone()["avg"]
+                        pr=conn.execute("SELECT AVG(ca1+ca2+COALESCE(ca3,0)+exam) avg FROM scores WHERE student_id=? AND term_id=?",(r["id"],prev["id"])).fetchone()["avg"]
                         if pr is not None and r["current_avg"]-pr<=-10: answer.append(f"{r['first_name']} {r['last_name']} ({r['class_name']}) — down {pr-r['current_avg']:.1f} points.")
                     answer=answer or ["No students met the current decline threshold of 10 points."]
             else:

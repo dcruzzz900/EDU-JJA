@@ -20,7 +20,9 @@ Credentials come only from environment variables and are scrubbed from every log
 """
 from __future__ import annotations
 
+import contextlib
 import datetime as _dt
+import backup_crypto
 import hashlib
 import json
 import logging
@@ -143,6 +145,8 @@ class R2Settings:
     prefix: str = "db-backups/"
     access_key_id: str = field(default="", repr=False)
     secret_access_key: str = field(default="", repr=False)
+    region: str = "auto"                                          # "auto" for Cloudflare R2; a real region for AWS S3
+    encryption_key: str = field(default="", repr=False)
 
     def __repr__(self) -> str:                                   # never print credentials
         return f"R2Settings(bucket={self.bucket!r}, prefix={self.prefix!r})"
@@ -178,12 +182,18 @@ class BackupConfig:
                 if v:
                     return v
             return ""
+        # R2_* settings keep working exactly as before; the S3_* names are for AWS S3 and other S3-compatible services.
         account = pick("BACKUP_R2_ACCOUNT_ID", "R2_ACCOUNT_ID")
         endpoint = pick("BACKUP_R2_ENDPOINT_URL", "R2_ENDPOINT_URL") or (f"https://{account}.r2.cloudflarestorage.com" if account else "")
-        key_id = pick("BACKUP_R2_ACCESS_KEY_ID", "R2_ACCESS_KEY_ID")
-        secret = pick("BACKUP_R2_SECRET_ACCESS_KEY", "R2_SECRET_ACCESS_KEY")
-        bucket = pick("BACKUP_R2_BUCKET", "R2_BUCKET")
-        prefix = (env.get("BACKUP_R2_PREFIX") or "db-backups/").strip()
+        region = pick("BACKUP_S3_REGION", "S3_REGION")
+        if not endpoint:
+            endpoint = pick("BACKUP_S3_ENDPOINT_URL", "S3_ENDPOINT_URL") or (f"https://s3.{region}.amazonaws.com" if region else "")
+        key_id = pick("BACKUP_R2_ACCESS_KEY_ID", "BACKUP_S3_ACCESS_KEY_ID", "R2_ACCESS_KEY_ID", "S3_ACCESS_KEY_ID")
+        secret = pick("BACKUP_R2_SECRET_ACCESS_KEY", "BACKUP_S3_SECRET_ACCESS_KEY", "R2_SECRET_ACCESS_KEY", "S3_SECRET_ACCESS_KEY")
+        bucket = pick("BACKUP_R2_BUCKET", "BACKUP_S3_BUCKET", "R2_BUCKET", "S3_BUCKET")
+        prefix = (env.get("BACKUP_R2_PREFIX") or env.get("BACKUP_S3_PREFIX") or "db-backups/").strip()
+        encryption_key = pick("BACKUP_ENCRYPTION_KEY")
+        register_secrets(encryption_key or None)
         register_secrets(key_id, secret)
         r2 = None
         if endpoint and key_id and secret and bucket:
@@ -192,7 +202,7 @@ class BackupConfig:
                 raise BackupError("config", "BACKUP_R2_PREFIX may only contain letters, digits, . _ - and /")
             if prefix and not prefix.endswith("/"):
                 prefix += "/"
-            r2 = R2Settings(endpoint, bucket, prefix, key_id, secret)
+            r2 = R2Settings(endpoint, bucket, prefix, key_id, secret, region or "auto", encryption_key)
         hh, _, mm = (env.get("BACKUP_DAILY_AT") or "02:00").partition(":")
         try:
             daily_at = (min(23, max(0, int(hh))), min(59, max(0, int(mm or 0))))
@@ -496,8 +506,13 @@ def plan_retention(names: Iterable[str], daily_keep: int = 30, monthly_keep: int
 class R2BackupStore:
     """The few S3 calls we need, against Cloudflare R2 (``client`` is a boto3 S3 client, or a fake in tests)."""
 
-    def __init__(self, client, bucket: str, prefix: str = "db-backups/"):
-        self.client, self.bucket, self.prefix = client, bucket, prefix
+    def __init__(self, client, bucket: str, prefix: str = "db-backups/", encryption_key: str = ""):
+        self.client, self.bucket, self.prefix, self.encryption_key = client, bucket, prefix, encryption_key
+        if encryption_key:
+            try:
+                backup_crypto.check_key(encryption_key)          # fail here: never fall back to uploading readable data
+            except backup_crypto.CryptoError as exc:
+                raise BackupError("config", str(exc)) from exc
 
     @classmethod
     def from_settings(cls, s: R2Settings) -> "R2BackupStore":
@@ -513,8 +528,8 @@ class R2BackupStore:
         except TypeError:
             cfg = Config(**opts)
         client = boto3.client("s3", endpoint_url=s.endpoint_url, aws_access_key_id=s.access_key_id,
-                              aws_secret_access_key=s.secret_access_key, region_name="auto", config=cfg)
-        return cls(client, s.bucket, s.prefix)
+                              aws_secret_access_key=s.secret_access_key, region_name=s.region, config=cfg)
+        return cls(client, s.bucket, s.prefix, s.encryption_key)
 
     def key(self, name: str) -> str:
         if not NAME_RE.match(name) and not (name.endswith(".json") and NAME_RE.match(name[:-5])):
@@ -522,12 +537,28 @@ class R2BackupStore:
         return f"{self.prefix}{name}"
 
     def upload(self, local_path: str, name: str, *, sha256: str, size: int, created_at: str) -> None:
-        self.client.upload_file(local_path, self.bucket, self.key(name), ExtraArgs={
-            "ContentType": "application/vnd.sqlite3",
-            "Metadata": {"sha256": sha256, "size": str(size), "created-at": created_at, "app": "my-school-hub"}})
+        metadata = {"sha256": sha256, "size": str(size), "created-at": created_at, "app": "my-school-hub"}
+        source = local_path
+        try:
+            if self.encryption_key:                                 # sha256 and size describe the database itself
+                source = local_path + ".enc.partial"
+                backup_crypto.encrypt_file(local_path, source, self.encryption_key)
+                metadata["enc"] = "shbk1"
+            self.client.upload_file(source, self.bucket, self.key(name),
+                                    ExtraArgs={"ContentType": "application/vnd.sqlite3", "Metadata": metadata})
+        finally:
+            if source != local_path:
+                with contextlib.suppress(OSError):
+                    os.remove(source)
 
     def head(self, name: str) -> dict:
-        return self.client.head_object(Bucket=self.bucket, Key=self.key(name))
+        head = self.client.head_object(Bucket=self.bucket, Key=self.key(name))
+        meta = {str(k).lower(): v for k, v in (head.get("Metadata") or {}).items()}
+        if meta.get("enc") and str(meta.get("size", "")).isdigit():
+            plain = int(meta["size"])
+            if head.get("ContentLength") == backup_crypto.encrypted_size(plain):      # complete: report the database size
+                head = {**head, "ContentLength": plain}
+        return head
 
     def put_manifest(self, name: str, manifest: dict) -> None:
         self.client.put_object(Bucket=self.bucket, Key=self.key(name + ".json"), ContentType="application/json",
@@ -543,6 +574,16 @@ class R2BackupStore:
 
     def download(self, name: str, dest: str) -> None:
         self.client.download_file(self.bucket, self.key(name), dest)
+        if not backup_crypto.is_encrypted(dest):                    # backups made before encryption was switched on
+            return
+        if not self.encryption_key:
+            raise BackupError("stage", "this backup is encrypted: set BACKUP_ENCRYPTION_KEY to the key used when it was made")
+        plain = dest + ".dec.partial"
+        try:
+            backup_crypto.decrypt_file(dest, plain, self.encryption_key)
+            os.replace(plain, dest)
+        except backup_crypto.CryptoError as exc:
+            raise BackupError("stage", str(exc)) from exc
 
     def list(self) -> list[dict]:
         out, token = [], None

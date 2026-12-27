@@ -72,7 +72,7 @@ def supervise(store, *, poll_s: float = 1.0, command=None, max_runtime_s: int | 
                 child = subprocess.Popen(command, cwd=HERE, start_new_session=True)
         elif child.poll() is None:
             for job in store._all():
-                if job["status"] == pdf_jobs.RUNNING and time.time() - (job.get("started_at") or time.time()) > max_runtime_s:
+                if job["status"] == pdf_jobs.RUNNING and job.get("kind") != "email_results" and time.time() - (job.get("started_at") or time.time()) > max_runtime_s:
                     log.error("pdf job %s exceeded %s s; stopping the renderer", job["id"], max_runtime_s)
                     _kill(child)
                     store.update(job["id"], status=pdf_jobs.FAILED, error="The PDF took too long to prepare. Please try again.")

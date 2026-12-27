@@ -50,6 +50,10 @@ def _int_env(env: Mapping[str, str], name: str, default: int, lo: int, hi: int) 
         return default
 
 
+class JobMessage(RuntimeError):
+    """A failure whose text is written for the user and is shown as it is."""
+
+
 class TooManyJobs(RuntimeError):
     pass
 
@@ -64,6 +68,19 @@ class PdfJobStore:
     # ---- paths and locks ---------------------------------------------------------------------------------------
     def _json(self, job_id: str) -> str:
         return os.path.join(self.dir, f"{job_id}.json")
+
+    def sent_list(self, job_id: str) -> set[int]:
+        try:
+            with open(os.path.join(self.dir, f"{job_id}.sent"), encoding="utf-8") as fh:
+                return {int(line) for line in fh.read().split()}
+        except (OSError, ValueError):
+            return set()
+
+    def mark_sent(self, job_id: str, item: int) -> None:
+        with os.fdopen(os.open(os.path.join(self.dir, f"{job_id}.sent"), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a") as fh:
+            fh.write(f"{int(item)}\n")
+            fh.flush()
+            os.fsync(fh.fileno())
 
     def pdf_path(self, job_id: str) -> str:
         return os.path.join(self.dir, f"{job_id}.pdf")
@@ -250,7 +267,7 @@ class PdfJobStore:
         for name in names:
             path = os.path.join(self.dir, name)
             try:
-                if name.endswith((".json", ".pdf", ".tmp")) and now - os.path.getmtime(path) > self.ttl_s:
+                if name.endswith((".json", ".pdf", ".tmp", ".sent")) and now - os.path.getmtime(path) > self.ttl_s:
                     os.remove(path)
                     removed.append(name)
             except OSError:
@@ -272,6 +289,11 @@ def run_job(store: PdfJobStore, job: dict, render: Callable[[dict], Any], *, bea
     status = FAILED
     try:
         data = render(job)
+        if isinstance(data, dict):                                       # a task with a summary instead of a file
+            stop.set()
+            store.update(job_id, status=DONE, result=data, error=None)
+            status = DONE
+            return status
         data = data.getvalue() if isinstance(data, io.BytesIO) else bytes(data)
         if not data.startswith(b"%PDF"):
             raise RuntimeError("the renderer did not produce a PDF")
@@ -291,7 +313,8 @@ def run_job(store: PdfJobStore, job: dict, render: Callable[[dict], Any], *, bea
         with contextlib.suppress(OSError):
             os.remove(store.pdf_path(job_id) + ".tmp")
         try:
-            store.update(job_id, status=FAILED, error=f"{type(exc).__name__}: {str(exc)[:300]}")
+            text = str(exc)[:300] if isinstance(exc, JobMessage) else f"{type(exc).__name__}: {str(exc)[:300]}"
+            store.update(job_id, status=FAILED, error=text)
         except Exception:
             log.error("could not record the failure of pdf job %s", job_id)
     finally:
@@ -351,6 +374,7 @@ def public_view(job: dict) -> dict:
     """What the browser may see (no school/user ids, session or server paths)."""
     view = {"id": job["id"], "status": job["status"], "filename": job["filename"], "kind": job["kind"],
             "bytes": job.get("bytes"), "error": job.get("error") if job["status"] == FAILED else None}
-    if job.get("progress"):
-        view["progress"] = job["progress"]
+    for field in ("progress", "result"):
+        if job.get(field):
+            view[field] = job[field]
     return view
