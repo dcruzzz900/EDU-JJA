@@ -22,7 +22,7 @@ sys.path.insert(0, ROOT)
 
 import file_storage as fs  # noqa: E402
 from file_storage import (ALL_NAMESPACES, NS_CUSTOM_FILES, NS_LOGOS, NS_MATERIALS, NS_PARENT_PHOTOS, NS_SIGNATURES,  # noqa: E402
-                          NS_STAFF_DOCUMENTS, NS_STAFF_PHOTOS, NS_STUDENT_PHOTOS, StorageError, StorageKeyError,
+                          NS_STAFF_DOCUMENTS, NS_STAFF_PHOTOS, NS_STUDENT_DOCUMENTS, NS_STUDENT_PHOTOS, StorageError, StorageKeyError,
                           validate_key)
 from file_storage.local import LocalStorage  # noqa: E402
 
@@ -103,6 +103,12 @@ def db_references(conn):
         refs.append((NS_PARENT_PHOTOS, r[1], f"parent {r[0]} photo"))
     for r in rows("SELECT id, school_id, user_id, stored_filename FROM staff_documents"):
         refs.append((NS_STAFF_DOCUMENTS, f"{r[1]}/{r[2]}/{r[3]}", f"staff document {r[0]}"))
+    try:
+        for r in rows("SELECT id, school_id, student_id, stored_filename FROM student_documents"):
+            refs.append((NS_STUDENT_DOCUMENTS, f"{r[1]}/{r[2]}/{r[3]}", f"student document {r[0]}"))
+    except Exception as exc:                                   # a database made before student documents existed
+        if "student_documents" not in str(exc):
+            raise
     for r in rows("SELECT id, school_id, filename FROM materials WHERE filename IS NOT NULL AND filename <> ''"):
         refs.append((NS_MATERIALS, f"{r[1]}/{r[2]}", f"material {r[0]}"))
     for r in rows("SELECT v.id, v.value FROM custom_field_values v JOIN custom_fields f ON f.id=v.field_id WHERE f.field_type='file' AND v.value IS NOT NULL"):
