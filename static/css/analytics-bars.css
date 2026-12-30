@@ -1,0 +1,26 @@
+/* School Analytics: readable bar charts (see static/js/analytics-bars.js) */
+.hb-body{height:auto!important;min-width:0!important}
+.hb{font-size:.9rem;line-height:1.35}
+.hb-legend{display:flex;flex-wrap:wrap;gap:.9rem;margin:.4rem 0;font-weight:600}.hb-legend i{display:inline-block;width:.8rem;height:.8rem;border-radius:3px;margin-right:.3rem}
+.hb-list{list-style:none;margin:0;padding:0}.hb-list li{padding:.55rem 0;border-bottom:1px solid var(--border,#dfe6ef)}.hb-list li:last-child{border-bottom:0}
+.hb-name{display:block;font-weight:700;overflow-wrap:anywhere;margin-bottom:.2rem}
+.hb-row{display:grid;grid-template-columns:minmax(0,7.5rem) minmax(0,1fr) auto;gap:.5rem;align-items:center;margin:.15rem 0}
+.hb-series{font-size:.8rem}
+.hb-row .hb-sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}.hb-row:has(.hb-sr){grid-template-columns:minmax(0,1fr) auto}
+.hb-track{display:block;height:.85rem;border-radius:99px;background:var(--border,#e5eaf2);overflow:hidden}.hb-bar{display:block;height:100%;border-radius:99px}
+.hb-value{font-weight:700;white-space:nowrap;min-width:3.2rem;text-align:right}
+html[data-bs-theme="dark"] .hb-track{background:#33405a}
+.chart-card canvas[hidden],.rc-card canvas[hidden]{display:none!important}
+.chart-card .chart-wrap,.chart-card .chart-wrap-sm,.chart-card .chart-scroll{height:auto!important;min-height:0!important;min-width:0!important;overflow:visible}
+/* the tables on this page: wrap the words instead of running off a phone screen */
+.card .table td,.card .table th{font-size:.85rem!important;white-space:normal!important;overflow-wrap:anywhere}
+@media (max-width:640px){
+  /* each row becomes a small card: nothing to scroll sideways, every value named */
+  .card table.hb-stack{display:block;min-width:0!important;width:100%}
+  .card table.hb-stack tbody,.card table.hb-stack tr,.card table.hb-stack td{display:block;width:auto!important}
+  .card table.hb-stack thead,.card table.hb-stack tr.hb-head{display:none}
+  .card table.hb-stack tr{border:1px solid var(--border,#dfe6ef);border-radius:10px;padding:.35rem .6rem;margin-bottom:.55rem}
+  .card table.hb-stack td{display:flex;justify-content:space-between;gap:.8rem;border:0!important;padding:.2rem 0!important;text-align:right;font-size:.85rem!important}
+  .card table.hb-stack td::before{content:attr(data-label);font-weight:700;text-align:left;flex:0 0 auto}
+  .card table.hb-stack td[data-label=""]{justify-content:flex-end}
+}
