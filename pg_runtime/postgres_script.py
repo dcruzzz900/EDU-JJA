@@ -23,7 +23,8 @@ import re
 from typing import Any, Sequence
 
 _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_POOLED_HOST = re.compile(r"-pooler(?:[.\-]|$)", re.IGNORECASE)
+# Neon's "-pooler" host, Supabase's pooler host, and the transaction-pool ports of Supabase (6543) and DigitalOcean (25061).
+_POOLED_HOST = re.compile(r"-pooler(?:[.\-]|$)|\.pooler\.supabase\.com|:(?:6543|25061)(?:[/?\s]|$)|\bport=(?:6543|25061)\b", re.IGNORECASE)
 
 
 def quote_schema(name: str) -> str:
