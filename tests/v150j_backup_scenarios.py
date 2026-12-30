@@ -112,7 +112,7 @@ TABLES = q("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT L
 
 # ------------------------------------------------------------------ 0) wiring
 print("=== 0) wiring")
-check("the real schema is in place: 113 application tables", TABLES == 113, TABLES)
+check("the real schema is in place: 114 application tables", TABLES == 114, TABLES)
 check("the maintenance gate is the FIRST before_request hook", A.app.before_request_funcs[None][0].__name__ == "_before")
 check("no scheduler thread starts in development by default", not [t for t in threading.enumerate() if t.name == "sh-backup-scheduler"])
 check("the platform dashboard link to backups still exists", "/platform/backups" in html(PLATFORM.get("/platform/dashboard")))
@@ -156,7 +156,7 @@ check("exactly one verified backup was made", len(entries) == 1 and entries[0]["
 name = entries[0]["name"] if entries else ""
 check("timestamped file name", re.fullmatch(r"school_backup_\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d\.sqlite", name) is not None, name)
 man = json.load(open(manager.manifest_path(name)))
-check("manifest records size, sha256, integrity and the 113 tables", man["integrity"] == "ok" and len(man["sha256"]) == 64 and man["table_count"] == TABLES, man)
+check("manifest records size, sha256, integrity and the 114 tables", man["integrity"] == "ok" and len(man["sha256"]) == 64 and man["table_count"] == TABLES, man)
 check("it was uploaded to R2 and confirmed", fake.names("school-backups") == [name] and man["upload_status"] == "confirmed")
 check("the backup contains the same schools/users/students as production", man["counts"] == {"schools": q("select count(*) from schools")[0][0], "users": q("select count(*) from users")[0][0], "students": q("select count(*) from students")[0][0]}, man["counts"])
 bc = sqlite3.connect(manager.path(name))

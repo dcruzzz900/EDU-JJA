@@ -34,8 +34,8 @@ def start():
 def stop(): srv.shutdown(); srv.server_close()
 def q(sql, *a):
     c = get_db(); r = c.execute(sql, a).fetchone(); c.close(); return r[0] if r else None
-# an existing score for student 3, typed online earlier
-_cl = A.app.test_client(); _cl.post("/login", data={"username": "admin", "password": "Pass1234", "csrf_token": re.search(r'name="csrf_token" value="([^"]+)"', _cl.get("/login").get_data(as_text=True)).group(1)})
+# an existing score for student 3, typed online earlier by the assigned subject teacher (only she may enter scores)
+_cl = A.app.test_client(); _cl.post("/login", data={"username": "aokafor", "password": "Pass1234", "csrf_token": re.search(r'name="csrf_token" value="([^"]+)"', _cl.get("/login").get_data(as_text=True)).group(1)})
 _cl.get("/dashboard")
 with _cl.session_transaction() as _s: _tok = _s["_csrf_token"]
 assert _cl.post("/api/scores/1/1/row", json={"student_id": 3, "ca1": "5", "ca2": "5", "exam": "20"}, headers={"X-CSRF-Token": _tok}).json["ok"]
@@ -82,7 +82,8 @@ with sync_playwright() as p:
     check("signing out removed the teacher's key from the device", not unlocked(page, fpA))
     check("...but their prepared pages are still there", len(cache_keys(page, f"sh-pages-v114-{fpA}")) == len(keysA))
     hits.clear(); login(page, "aokafor"); page.wait_for_timeout(6000)
-    check("signing in again did NOT download everything again", len(hits) < 8, f"{len(hits)} requests vs {n_first} the first time: {hits[:12]}")
+    again = [h for h in hits if h not in ("/login", "/service-worker.js") and not h.startswith("/api/")]     # pages, not health probes
+    check("signing in again did NOT download everything again", len(again) <= 3, f"{len(again)} pages vs {n_first} requests the first time: {again[:12]}")
     check("the teacher's key is open again", unlocked(page, fpA))
     page.goto(f"{BASE}/dashboard"); page.wait_for_selector("#shConn")
     sc = page.evaluate("""async (cls) => { const c = await caches.open('sh-pages-v114-' + (await (await fetch('/api/sync/session')).json()).fingerprint); for (const r of await c.keys()) { const u = new URL(r.url); if (/score/.test(u.pathname)) { const t = await (await fetch(u.pathname + u.search)).text(); if (t.includes('id="scoreApp"') && t.includes('/api/scores/1/1/row')) return u.pathname + u.search; } } return null; }""", cls)
@@ -113,8 +114,8 @@ with sync_playwright() as p:
     print("=== 5. the teacher works offline ===")
     page.goto(f"{BASE}/my-class/{cls}/roll-call"); page.wait_for_selector("#shConn")
     check("roll-call opens offline (prepared, never visited by her)", "Roll Call" in page.content())
-    page.click('button[type="submit"]'); page.wait_for_function("() => /pending/.test(document.getElementById('shConn').innerText)", timeout=15000)
-    check("attendance saved on the device", "1 pending" in chip(page).inner_text())
+    page.click('button[type="submit"]'); page.wait_for_function("() => /waiting/.test(document.getElementById('shConn').innerText)", timeout=15000)
+    check("attendance saved on the device", "1 task waiting" in chip(page).inner_text())
     page.goto(f"{BASE}{sc}"); page.wait_for_selector("#scoreApp", state="attached"); page.wait_for_timeout(800)
     res = page.evaluate("""async () => { const r = await fetch('/api/scores/1/1/row', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({student_id:3, ca1:'7', ca2:'7', exam:'7', note:'TEACHER-PRIVATE'})}); return [r.status, await r.json()]; }""")
     check("an offline score edit is queued", res[0] == 202 and res[1]["queued"], res)
@@ -125,27 +126,29 @@ with sync_playwright() as p:
     logout(page); page.wait_for_selector("#unifiedLoginForm", timeout=15000)
     offline_login(page, "admin", "Pass1234"); page.wait_for_url("**/dashboard", timeout=15000); page.wait_for_selector("#shConn")
     check("the administrator gets HIS pages (different person, different cache)", page.evaluate("() => document.querySelector('meta[name=sh-user]').content") == fpB)
-    check("the teacher's waiting changes are NOT counted or shown for the administrator", "pending" not in chip(page).inner_text())
+    check("the teacher's waiting changes are NOT counted or shown for the administrator", "waiting" not in chip(page).inner_text() and "pending" not in chip(page).inner_text())
     page.goto(f"{BASE}/my-class/{cls}/roll-call")
     meta = page.evaluate("() => (document.querySelector('meta[name=sh-user]') || {}).content || ''")
     check("the administrator can never be served the teacher's cached roll-call", meta != fpA, meta)
-    page.wait_for_function("() => !document.getElementById('signedin').hidden", timeout=10000)
-    check("...he gets the friendly 'not available offline' page instead, with a sign-out button", page.locator("#switch").count() == 1)
-    page.click("#switch")
+    # V155: a signed-in person who opens a page that was never saved for them is taken to their OWN saved dashboard.
+    check("...he is taken to his own dashboard, with none of the teacher's roll call", page.url.endswith("/dashboard") and meta == fpB
+          and "Roll Call" not in page.inner_text("body"), (page.url, meta))
+    logout(page)
 
     print("=== 7. the server comes back; the teacher's changes are sent ===")
     page.wait_for_selector("#unifiedLoginForm", timeout=15000)
     offline_login(page, "aokafor", "Pass1234"); page.wait_for_url("**/dashboard", timeout=15000); page.wait_for_selector("#shConn")
-    check("her waiting changes are still there for her", "2 pending" in chip(page).inner_text(), chip(page).inner_text())
+    check("her waiting changes are still there for her", "2 tasks waiting" in chip(page).inner_text(), chip(page).inner_text())
     start()
     # V152: no password dialog. She signed out earlier, so the server has no session for her: a quiet note offers the NORMAL sign-in page.
     page.wait_for_selector(".sh-offline-toast a[href='/login']", timeout=40000)
     check("V152: she is NOT shown a password box - only a quiet 'Sign in again' note with a link to the normal sign-in page", page.locator(".sh-prep input[type=password]").count() == 0 and "Sign in again" in page.locator(".sh-offline-toast").first.inner_text())
-    check("her waiting changes are still safe on the device while she has no server session", "2 pending" in chip(page).inner_text() or "pending" in chip(page).inner_text())
+    check("her waiting changes are still safe on the device while she has no server session", "2 tasks" in chip(page).inner_text())
     page.click(".sh-offline-toast a[href='/login']"); page.wait_for_selector("#unifiedLoginForm", timeout=15000)
     page.fill('#unifiedLoginForm input[name="username"]', "aokafor"); page.fill('#unifiedLoginForm input[name="password"]', "Pass1234"); page.click('#unifiedLoginForm button[type="submit"]')
     page.wait_for_url("**/dashboard", timeout=20000); page.wait_for_selector("#shConn")
-    page.wait_for_function("() => !/pending/.test(document.getElementById('shConn').innerText) && /^(Online|Sync Completed)/.test(document.getElementById('shConn').innerText)", timeout=60000)
+    page.wait_for_function("() => !/waiting|pending/.test(document.getElementById('shConn').innerText) && /^(Online|All data synchronized)/.test(document.getElementById('shConn').innerText.trim())", timeout=60000)
+    check("the header never claimed a failure", "Failed" not in chip(page).inner_text(), chip(page).inner_text())
     check("ATTENDANCE SYNCHRONIZED", q("SELECT COUNT(*) FROM attendance_records") > n_att)
     check("her offline score applied", q("SELECT ca1 FROM scores WHERE student_id=3 AND subject_id=1 AND term_id=(SELECT id FROM terms WHERE is_active=1)") == 7)
     check("no conflict was raised for her own offline edits", q("SELECT COUNT(*) FROM sync_conflicts") == n_conf)
