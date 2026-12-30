@@ -1,6 +1,6 @@
 """V149 shared file storage: local disk (standalone / offline) or Cloudflare R2 (Render production)."""
 from .base import (ALL_NAMESPACES, NS_CUSTOM_FILES, NS_LOGOS, NS_MATERIALS, NS_PARENT_PHOTOS, NS_SIGNATURES,
-                   NS_STAFF_DOCUMENTS, NS_STAFF_PHOTOS, NS_STUDENT_PHOTOS, FileStorage, ObjectInfo,
+                   NS_STAFF_DOCUMENTS, NS_STAFF_PHOTOS, NS_STUDENT_DOCUMENTS, NS_STUDENT_PHOTOS, FileStorage, ObjectInfo,
                    StorageConfigError, StorageError, StorageKeyError, StorageNotFound, StorageUnavailable,
                    guess_content_type, validate_key)
 from .config import build_storage, default_roots

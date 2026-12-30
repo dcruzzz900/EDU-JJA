@@ -14,7 +14,7 @@ STORAGE_LOCAL_FALLBACK     1 = also read the old local folders while migrating
 import os
 import re
 
-from .base import (NS_CUSTOM_FILES, NS_LOGOS, NS_MATERIALS, NS_PARENT_PHOTOS, NS_SIGNATURES, NS_STAFF_DOCUMENTS,
+from .base import (NS_CUSTOM_FILES, NS_LOGOS, NS_MATERIALS, NS_PARENT_PHOTOS, NS_SIGNATURES, NS_STAFF_DOCUMENTS, NS_STUDENT_DOCUMENTS,
                    NS_STAFF_PHOTOS, NS_STUDENT_PHOTOS, StorageConfigError)
 from .fallback import FallbackStorage
 from .local import LocalStorage
@@ -28,7 +28,7 @@ _TRUE = {"1", "true", "yes", "on"}
 _LOCAL_FOLDERS = {
     NS_LOGOS: "", NS_STUDENT_PHOTOS: "student_photos", NS_STAFF_PHOTOS: "staff_photos", NS_PARENT_PHOTOS: "parent_photos",
     NS_SIGNATURES: "signatures", NS_STAFF_DOCUMENTS: "staff_documents", NS_MATERIALS: "materials",
-    NS_CUSTOM_FILES: "custom_field_files",
+    NS_CUSTOM_FILES: "custom_field_files", NS_STUDENT_DOCUMENTS: "student_documents",
 }
 
 
