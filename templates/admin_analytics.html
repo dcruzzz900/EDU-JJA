@@ -18,8 +18,7 @@
 <div class="card ai-dashboard-banner"><div><span class="eyebrow">✦ AI POWERED</span><h3>Your school intelligence center</h3><p>Analyse performance, draft comments, detect trends and ask natural-language questions about your school's academic data.</p></div><a class="btn btn-primary" href="{{ url_for('ai_command_center') }}">Open AI Assistant →</a></div>
 <div class="card" style="margin-top:18px"><div class="section-title"><div><h3 class="icon-title"><span class="card-icon">{{ dicon('trend-up') }}</span>School Result Performance Trend</h3><p class="muted">{% if term %}Average score by term, {{ term.session_name }}.{% else %}Set an active academic term to see this.{% endif %}</p></div><a class="btn btn-primary btn-sm" href="{{ url_for('ai_alerts') }}">View AI Alerts →</a></div>
 {% if performance_trend and performance_trend|selectattr('assessed')|list %}
-<div class="mini-bars" aria-label="School result performance trend">{% for t in performance_trend %}<i style="height:{{ t.avg_score or 0 }}%" title="{{ t.term.name }}: {% if t.avg_score is not none %}avg {{ t.avg_score }}%, pass rate {{ t.pass_rate }}%{% else %}no scores recorded{% endif %}"></i>{% endfor %}</div>
-<div style="display:flex;gap:8px;margin-top:8px"><span class="muted" style="font-size:0.6875rem;flex:1;text-align:center">&nbsp;</span>{% for t in performance_trend %}<span class="muted" style="font-size:0.6875rem;flex:1;text-align:center">{{ t.term.name }}{% if t.avg_score is not none %}<br>{{ t.avg_score }}%{% endif %}</span>{% endfor %}</div>
+<div class="hb"><ul class="hb-list">{% for t in performance_trend %}<li><b class="hb-name">{{ t.term.name }}</b>{% if t.avg_score is not none %}<div class="hb-row"><span class="hb-series hb-sr">Average score</span><span class="hb-track"><span class="hb-bar" style="width:{{ t.avg_score }}%;background:#1d4ed8"></span></span><span class="hb-value">{{ t.avg_score }}%</span></div><span class="muted">Pass rate {{ t.pass_rate }}%</span>{% else %}<span class="muted">No scores recorded</span>{% endif %}</li>{% endfor %}</ul></div>
 {% else %}<p class="muted">No scores recorded yet this session.</p>{% endif %}
 </div>
 <div class="grid-2" style="margin-top:18px">
@@ -35,31 +34,12 @@
 <div data-slot="top-students">{{ top_students_table(top_students) }}</div>
 </div>
 {% endblock %}
-{% block extra_scripts %}<script src="{{ url_for('static', filename='js/role-charts.js') }}"></script>{% include "partials/react_cdn.html" %}
-{% if class_performance_chart or (gender_stats and (gender_stats.boys or gender_stats.girls)) or attendance_trend or enrolment %}
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
-<script src="{{ url_for('static', filename='js/chart-kit.js') }}"></script>
-<script src="{{ url_for('static', filename='js/dashboard-charts.js') }}"></script>
-<script>
-(function(){
-  var CLASS_LABELS = {{ (class_performance_chart|map(attribute='class_name')|list)|tojson }};
-  var CLASS_AVG = {{ (class_performance_chart|map(attribute='avg_score')|list)|tojson }};
-  var CLASS_PASS = {{ (class_performance_chart|map(attribute='pass_rate')|list)|tojson }};
-  var GENDER_BOYS = {{ (gender_stats.boys if gender_stats else 0)|tojson }};
-  var GENDER_GIRLS = {{ (gender_stats.girls if gender_stats else 0)|tojson }};
-  var ATT_LABELS = {{ (attendance_trend|map(attribute='label')|list)|tojson }};
-  var ATT_RATE = {{ (attendance_trend|map(attribute='rate')|list)|tojson }};
-  var ENR_LABELS = {{ (enrolment|map(attribute='class_name')|list)|tojson }};
-  var ENR_COUNT = {{ (enrolment|map(attribute='total')|list)|tojson }};
-  var ENR_BOYS = {{ (enrolment|map(attribute='boys')|list)|tojson }};
-  var ENR_GIRLS = {{ (enrolment|map(attribute='girls')|list)|tojson }};
-  window.schoolHubDashboardCharts && window.schoolHubDashboardCharts({
-    classLabels: CLASS_LABELS, classAvg: CLASS_AVG, classPass: CLASS_PASS,
-    genderBoys: GENDER_BOYS, genderGirls: GENDER_GIRLS,
-    attendanceLabels: ATT_LABELS, attendanceRate: ATT_RATE,
-    enrolmentLabels: ENR_LABELS, enrolmentCount: ENR_COUNT, enrolmentBoys: ENR_BOYS, enrolmentGirls: ENR_GIRLS,
-  });
-})();
-</script>
-{% endif %}
+{% block extra_scripts %}<link rel="stylesheet" href="{{ url_for('static', filename='css/analytics-bars.css') }}">
+<script type="application/json" id="analyticsData">{{ {
+  'classLabels': class_performance_chart|map(attribute='class_name')|list, 'classAvg': class_performance_chart|map(attribute='avg_score')|list,
+  'classPass': class_performance_chart|map(attribute='pass_rate')|list,
+  'attendanceLabels': attendance_trend|map(attribute='label')|list, 'attendanceRate': attendance_trend|map(attribute='rate')|list,
+  'enrolmentLabels': enrolment|map(attribute='class_name')|list, 'enrolmentCount': enrolment|map(attribute='total')|list,
+  'enrolmentBoys': enrolment|map(attribute='boys')|list, 'enrolmentGirls': enrolment|map(attribute='girls')|list }|tojson }}</script>
+<script src="{{ url_for('static', filename='js/analytics-bars.js') }}"></script>{% include "partials/react_cdn.html" %}
 <script src="{{ url_for('static', filename='js/react-ui/dashboard-filters.js') }}"></script>{% endblock %}
