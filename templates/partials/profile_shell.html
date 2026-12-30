@@ -1,0 +1,19 @@
+{# Shared Profile Foundation. The summary inside #profileApp is what shows if React cannot load; profile.js replaces it. #}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/profile.css') }}">
+<div id="profileApp">
+  <div class="card">
+    <h3>{{ profile.name }}</h3>
+    {% if profile.photo %}<img class="passport-img" src="{{ profile.photo }}" alt="Passport photo">{% endif %}
+    {% for label, value in profile.ids %}<p><b>{{ label }}:</b> {{ value if value not in (none, '') else '—' }}</p>{% endfor %}
+    <p><b>Status:</b> {{ profile.status.label }}</p>
+    {% for a in profile.actions %}<a class="btn btn-sm {{ 'btn-primary' if a.primary else 'btn-secondary' }}" href="{{ a.href }}">{{ a.label }}</a> {% endfor %}
+  </div>
+  {% for section in profile.tabs[0].sections if section.type == 'info' %}
+  <div class="card"><h3>{{ section.title }}</h3>
+    {% for label, value in section.rows %}<p><b>{{ label }}:</b> {{ value if value not in (none, '') else '—' }}</p>{% endfor %}
+  </div>
+  {% endfor %}
+</div>
+<script type="application/json" id="profileData">{{ profile|tojson }}</script>
+{% include "partials/react_cdn.html" %}
+<script src="{{ url_for('static', filename='js/react-ui/profile.js') }}"></script>
