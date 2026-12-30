@@ -862,15 +862,21 @@ def register_v61_routes(app, h):
                            f"WHERE sc.term_id=:tid AND c.school_id=:sid{cf}{sf} GROUP BY c.id")
             class_perf = h["sort_classes"](class_perf)
             scale = conn.execute("SELECT grade, min_score, max_score FROM grade_scale WHERE school_id=? ORDER BY min_score DESC", (school,)).fetchall()
-            totals = [r[0] for r in q(f"SELECT {TOTAL} t FROM scores sc JOIN students st ON st.id=sc.student_id JOIN classes c ON c.id=st.class_id WHERE sc.term_id=:tid AND c.school_id=:sid{cf}{sf}")]
+            scored = q(f"SELECT {TOTAL} t, c.id cid FROM scores sc JOIN students st ON st.id=sc.student_id JOIN classes c ON c.id=st.class_id WHERE sc.term_id=:tid AND c.school_id=:sid{cf}{sf}")
+            totals = [r[0] for r in scored]
             grade_counts = {g["grade"]: 0 for g in scale}
-            for t_ in totals:
-                for g in scale:
+            failed, scales = 0, {}                       # a published class is counted with the scale it was published with
+            for row in scored:
+                t_, cid = row[0], row[1]
+                if cid not in scales:
+                    frozen = h["grade_bands_for"](conn, school, cid, term["id"])
+                    scales[cid] = (sorted(frozen, key=lambda b: b["min_score"], reverse=True), h["fail_grade_of"](frozen))
+                bands, fail_grade = scales[cid]
+                for g in bands:
                     if g["min_score"] <= t_ <= g["max_score"] + 0.999:
-                        grade_counts[g["grade"]] += 1
+                        grade_counts[g["grade"]] = grade_counts.get(g["grade"], 0) + 1
+                        failed += g["grade"] == fail_grade
                         break
-            fail_grade = scale[-1]["grade"] if scale else None
-            failed = grade_counts.get(fail_grade, 0) if fail_grade else 0
             passed = len(totals) - failed
             pass_rate = round(passed * 100 / len(totals), 1) if totals else None
             avg_all = round(sum(totals) / len(totals), 1) if totals else None

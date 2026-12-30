@@ -63,7 +63,9 @@ class TimedConnection(sqlite3.Connection):
 
 def instrument(conn):
     """For PostgreSQL adapter connections (SQLite ones use TimedConnection as their factory)."""
-    original = conn.execute
+    original = getattr(conn, "execute", None)
+    if original is None:
+        return conn
 
     def execute(*args, **kwargs):
         with timed("db_ms", "queries"):

@@ -3175,6 +3175,19 @@ def migration_056_automated_timetable_v2(conn):
 
 STEPS.append(("automated_timetable_v2", migration_056_automated_timetable_v2))
 
+
+def migration_student_documents(conn):
+    """Documents attached to a student (the counterpart of staff_documents). Adds a table; changes nothing else."""
+    conn.execute("""CREATE TABLE IF NOT EXISTS student_documents (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, school_id INTEGER NOT NULL, tenant_id TEXT NOT NULL, student_id INTEGER NOT NULL,
+        category TEXT NOT NULL DEFAULT 'Other', original_filename TEXT NOT NULL, stored_filename TEXT NOT NULL,
+        mime_type TEXT, size_bytes INTEGER NOT NULL DEFAULT 0, uploaded_by INTEGER, uploaded_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(student_id, stored_filename))""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_student_documents_owner ON student_documents(tenant_id,school_id,student_id)")
+
+
+STEPS.append(("student_documents", migration_student_documents))
+
 def migration_057_staff_profile_documents(conn):
     """Store the exact staff signup name parts and tenant-scoped staff documents.
     Existing users retain their legacy `name` value and are backfilled safely.
