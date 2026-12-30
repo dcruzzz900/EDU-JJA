@@ -393,7 +393,7 @@ def provision(*, dsn: str, environment: str, apply: bool, confirm_disposable: bo
         return redact.scrub(report)
 
     if report["target"]["pooled_host"]:
-        say("refusing: the connection string uses Neon's pooled (-pooler) host. Provisioning needs the DIRECT host.")
+        say("refusing: the connection string points at a connection pooler. Provisioning needs the provider's DIRECT host and port.")
         return finish("REFUSED", EXIT_REFUSED, decision={"action": "refuse", "refused": True,
                       "summary": "pooled (PgBouncer) host; use the direct host"})
 
