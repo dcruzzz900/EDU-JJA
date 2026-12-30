@@ -1107,7 +1107,7 @@ class CliTests(Base):
         name = [w for w in listing.split() if w.startswith("school_backup_")][0]
         verify = self.run_cli("verify", name)
         self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
-        self.assertIn("113 tables", verify.stdout)
+        self.assertIn("114 tables", verify.stdout)
         c = sqlite3.connect(self.db); c.execute("UPDATE students SET first_name='CHANGED'"); c.commit(); c.close()
         self.assertEqual(set(names()), {"CHANGED"})
         self.assertEqual(self.run_cli("restore", name, stdin="nope\n").returncode, 2, "without typing RESTORE nothing happens")
