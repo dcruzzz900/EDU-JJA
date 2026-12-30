@@ -36,7 +36,7 @@ let lastWriteAt = 0;
 const weakNet = () => { const c = self.navigator && self.navigator.connection; return !!c && (c.saveData || /2g/.test(c.effectiveType || '')); };
 const checkedAt = new Map();                                                // static files already revalidated recently
 const PAGE_MAX = 700;                                                       // cached pages / images / API answers per person (oldest are evicted first)
-const API_READ = /^\/api\/(dashboard\/analytics|preferences)$/;              // read-only JSON that may be kept per person (never anything that writes)
+const API_READ = /^\/api\/(dashboard\/analytics|preferences|profile\/(student|staff)\/\d+\/[a-z]+)$/;              // read-only JSON that may be kept per person (never anything that writes)
 const TENANT_IMAGE = /^\/(school-logo|staff\/\d+\/photo|students\/\d+\/photo|screen-media\/[0-9a-f]{40}\.(png|jpg|gif|webp))$/;
 const SYNC_TAG = 'sh-sync';
 const SHELL = [
