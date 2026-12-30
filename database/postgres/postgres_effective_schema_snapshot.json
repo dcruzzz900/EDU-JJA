@@ -2,15 +2,15 @@
   "source_database": "SQLite in-memory database",
   "scope_warning": "This is the final SQLite schema after running the application's real migration registry. It is an inventory/reference only; SQLite SQL is not PostgreSQL SQL. No production data is included.",
   "migration_state": {
-    "schema_version": 99,
-    "applied_named_steps": 76
+    "schema_version": 100,
+    "applied_named_steps": 77
   },
   "counts": {
-    "tables": 113,
+    "tables": 114,
     "views": 0,
-    "indexes": 148,
+    "indexes": 149,
     "triggers": 158,
-    "columns": 1569,
+    "columns": 1580,
     "foreign_keys": 125
   },
   "tables": [
@@ -11667,6 +11667,115 @@
       ]
     },
     {
+      "name": "student_documents",
+      "create_sql": "CREATE TABLE student_documents (\n        id INTEGER PRIMARY KEY AUTOINCREMENT, school_id INTEGER NOT NULL, tenant_id TEXT NOT NULL, student_id INTEGER NOT NULL,\n        category TEXT NOT NULL DEFAULT 'Other', original_filename TEXT NOT NULL, stored_filename TEXT NOT NULL,\n        mime_type TEXT, size_bytes INTEGER NOT NULL DEFAULT 0, uploaded_by INTEGER, uploaded_at TEXT DEFAULT CURRENT_TIMESTAMP,\n        UNIQUE(student_id, stored_filename))",
+      "columns": [
+        {
+          "cid": 0,
+          "name": "id",
+          "type": "INTEGER",
+          "notnull": false,
+          "default": null,
+          "primary_key_position": 1
+        },
+        {
+          "cid": 1,
+          "name": "school_id",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": null,
+          "primary_key_position": 0
+        },
+        {
+          "cid": 2,
+          "name": "tenant_id",
+          "type": "TEXT",
+          "notnull": true,
+          "default": null,
+          "primary_key_position": 0
+        },
+        {
+          "cid": 3,
+          "name": "student_id",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": null,
+          "primary_key_position": 0
+        },
+        {
+          "cid": 4,
+          "name": "category",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "'Other'",
+          "primary_key_position": 0
+        },
+        {
+          "cid": 5,
+          "name": "original_filename",
+          "type": "TEXT",
+          "notnull": true,
+          "default": null,
+          "primary_key_position": 0
+        },
+        {
+          "cid": 6,
+          "name": "stored_filename",
+          "type": "TEXT",
+          "notnull": true,
+          "default": null,
+          "primary_key_position": 0
+        },
+        {
+          "cid": 7,
+          "name": "mime_type",
+          "type": "TEXT",
+          "notnull": false,
+          "default": null,
+          "primary_key_position": 0
+        },
+        {
+          "cid": 8,
+          "name": "size_bytes",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "0",
+          "primary_key_position": 0
+        },
+        {
+          "cid": 9,
+          "name": "uploaded_by",
+          "type": "INTEGER",
+          "notnull": false,
+          "default": null,
+          "primary_key_position": 0
+        },
+        {
+          "cid": 10,
+          "name": "uploaded_at",
+          "type": "TEXT",
+          "notnull": false,
+          "default": "CURRENT_TIMESTAMP",
+          "primary_key_position": 0
+        }
+      ],
+      "foreign_keys": [],
+      "indexes": [
+        {
+          "name": "idx_student_documents_owner",
+          "unique": false,
+          "origin": "c",
+          "partial": false
+        },
+        {
+          "name": "sqlite_autoindex_student_documents_1",
+          "unique": true,
+          "origin": "u",
+          "partial": false
+        }
+      ]
+    },
+    {
       "name": "student_skill_ratings",
       "create_sql": "CREATE TABLE student_skill_ratings (\n    id INTEGER PRIMARY KEY AUTOINCREMENT,\n    student_id INTEGER NOT NULL,\n    term_id INTEGER NOT NULL,\n    trait_id INTEGER NOT NULL,\n    rating INTEGER CHECK(rating BETWEEN 1 AND 5), client_uuid TEXT, updated_at TEXT, is_deleted INTEGER DEFAULT 0,\n    FOREIGN KEY(student_id) REFERENCES students(id),\n    FOREIGN KEY(term_id) REFERENCES terms(id),\n    FOREIGN KEY(trait_id) REFERENCES \"skill_traits_old\"(id),\n    UNIQUE(student_id, term_id, trait_id)\n)",
       "columns": [
@@ -16695,6 +16804,12 @@
       "name": "idx_staff_name_history_user",
       "table": "staff_name_history",
       "sql": "CREATE INDEX idx_staff_name_history_user ON staff_name_history(school_id, user_id)"
+    },
+    {
+      "type": "index",
+      "name": "idx_student_documents_owner",
+      "table": "student_documents",
+      "sql": "CREATE INDEX idx_student_documents_owner ON student_documents(tenant_id,school_id,student_id)"
     },
     {
       "type": "index",
