@@ -164,7 +164,7 @@ check("RS_LANDSCAPE flips to true", "var RS_LANDSCAPE = true" in s, s)
 
 bs = broadsheet()
 check("the broadsheet stays landscape regardless of the per-sheet orientation setting (it's a separate, always-landscape document)",
-      "@page{size:A4 landscape;margin:10mm}" in bs, bs[:600])
+      "@page{size:A3 landscape;margin:8mm}" in bs, bs[:600])
 
 run("UPDATE result_display_settings SET page_orientation='portrait' WHERE school_id=1")
 

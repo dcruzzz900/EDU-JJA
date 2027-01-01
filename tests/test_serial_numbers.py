@@ -148,9 +148,9 @@ class SerialNumbers(unittest.TestCase):
             r = printed.get(A.app.url_map.bind('x').build('broadsheet_print', {'class_id': cid, 'term_id': TERM['id']}))
             assert r.status_code == 200
             html = r.get_data(as_text=True)
-            cells = re.findall(r'<tr><td class="sn">(\\d+)</td>', html)
+            cells = re.findall(r'<tr[^>]*><td class="sn">(\\d+)</td>', html)
             assert [int(x) for x in cells] == list(range(1, 31)), cells[:5]
-            assert html.index('>S/N<') < html.index('>Student<')
+            assert html.index('>S/N<') < html.index('>Student Name<')
             csvr = cl.get(f"/reports/broadsheet?class_id={cid}&term_id={TERM['id']}&format=csv")
             table = list(csv.reader(io.StringIO(csvr.get_data(as_text=True))))
             assert table[0][0] == "S/N" and [int(r[0]) for r in table[1:]] == list(range(1, 31))
