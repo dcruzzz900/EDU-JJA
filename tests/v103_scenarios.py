@@ -1,6 +1,7 @@
 """V103 scenarios: subject position follows its switch on the cumulative table (HTML + PDF), cumulative broadsheet carries every term's
 CA/exam/total, Start review opens the class's submitted results, approval notifies the class/form teacher, signature gap, Next Term
 Resumes entered on the Academic Record page, status badge honest, download follows display settings. Run: python tests/v103_scenarios.py"""
+import os; os.environ["PDF_DOWNLOAD_FALLBACK"] = "drawn"   # these check the server-drawn (ReportLab) sheets
 import io, logging, os, re, sys, tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.environ["DATA_DIR"] = tempfile.mkdtemp(prefix="v103_")

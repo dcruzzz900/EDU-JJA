@@ -1,5 +1,6 @@
 """End-to-end scenarios for the V64 requirements (own process, fresh DB, real HTTP requests).
 Run: python tests/v64_scenarios.py   (exit 0 = all passed)"""
+import os; os.environ["PDF_DOWNLOAD_FALLBACK"] = "drawn"   # these check the server-drawn (ReportLab) sheets
 import glob
 import io
 import logging

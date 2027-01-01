@@ -1,6 +1,7 @@
 """V100 scenarios: sample design for print + download, cumulative table fits A4 portrait with Remark visible,
 fallback PDF matches the print design, all sample Affective/Psychomotor domains captured and selectable.
 (own process, fresh DB, real HTTP requests). Run: python tests/v100_scenarios.py"""
+import os; os.environ["PDF_DOWNLOAD_FALLBACK"] = "drawn"   # these check the server-drawn (ReportLab) sheets
 import io, logging, os, re, sys, tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.environ["DATA_DIR"] = tempfile.mkdtemp(prefix="v100_")

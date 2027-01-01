@@ -1,6 +1,7 @@
 """V101 scenarios: six selectable result sheet designs (settings-driven, print + PDF on both render paths), passport fills
 its frame without a border, tick-box domain rating table (blank clears), submit-for-review needs only ONE saved score,
 form teachers can save ratings while the Principal's comment is shown. Run: python tests/v101_scenarios.py"""
+import os; os.environ["PDF_DOWNLOAD_FALLBACK"] = "drawn"   # these check the server-drawn (ReportLab) sheets
 import io, logging, os, re, sys, tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.environ["DATA_DIR"] = tempfile.mkdtemp(prefix="v101_")

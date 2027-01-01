@@ -1,5 +1,6 @@
 """Signature rendering on result sheets: shown/hidden, dark and clear, original untouched, sits just above its line, identical on screen,
 print and PDF, one shared component. Own process, fresh DB, real HTTP + real Chromium. Run: python tests/signature_scenarios.py"""
+import os; os.environ["PDF_DOWNLOAD_FALLBACK"] = "drawn"   # these check the server-drawn (ReportLab) sheets
 import base64, glob, hashlib, io, logging, os, re, shutil, subprocess, sys, tempfile, threading
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.environ["DATA_DIR"] = tempfile.mkdtemp(prefix="sig_"); os.environ["BACKUP_SCHEDULER"] = "0"

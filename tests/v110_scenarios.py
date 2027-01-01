@@ -1,5 +1,6 @@
 """V110 scenarios: Date of Birth on the result sheet (Result Display Settings switch), identical across preview / print / PDF fallback,
 and light/dark independence of the printed document. Run: python tests/v110_scenarios.py"""
+import os; os.environ["PDF_DOWNLOAD_FALLBACK"] = "drawn"   # these check the server-drawn (ReportLab) sheets
 import io, logging, os, re, sys, tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.environ["DATA_DIR"] = tempfile.mkdtemp(prefix="v110_")

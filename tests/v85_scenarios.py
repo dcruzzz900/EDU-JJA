@@ -245,7 +245,7 @@ s_auto = html(ADMIN.get("/result/1/print?term_id=1"))
 # still saved and still decides for a plain per-term sheet.
 check("page_orientation='auto' is still saved (V100: a result showing the cumulative table is forced to portrait)",
       "var RS_ORIENTATION = \"portrait\"" in s_auto, s_auto)
-check("...and the auto-orientation decision function is present on the print page", "function decideOrientation()" in s_auto)
+check("...and the auto-orientation decision function is present on the print page", "function decideOrientation(" in s_auto)
 
 s_cum_auto = html(ADMIN.get(f"/cumulative/student/1/print?session_id={session_id}&term_id={term2}"))
 check("V100: the cumulative print page is always A4 portrait", "var RS_ORIENTATION = \"portrait\"" in s_cum_auto, s_cum_auto)

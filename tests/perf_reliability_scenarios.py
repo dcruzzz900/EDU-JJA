@@ -312,6 +312,7 @@ limit = os.path.join(DATA, "limit")
 for value, small in ((str(512 << 20), True), (str(2048 << 20), False), ("max", False)):
     open(limit, "w").write(value)
     check(f"memory limit {value}: small instance is {small}", pdf_batches.small_instance((limit,)) is small)
+os.environ["PDF_DOWNLOAD_FALLBACK"] = "drawn"   # the section below checks the server-drawn class PDF
 os.environ.update(PDF_CLASS_ENGINE="simple", PDF_SIMPLE_MIN_STUDENTS="15")
 browser_calls, real_render = [], html_pdf.render_documents
 html_pdf.render_documents = lambda *a, **k: browser_calls.append(1)
