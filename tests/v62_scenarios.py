@@ -379,7 +379,14 @@ c1 = db(); run_photo = "student_1_test.png"
 os.makedirs(A.STUDENT_PHOTOS_DIR, exist_ok=True)
 open(os.path.join(A.STUDENT_PHOTOS_DIR, run_photo), "wb").write(png())
 c1.execute("UPDATE students SET photo_filename=? WHERE id=1", (run_photo,)); c1.commit(); c1.close()
-check("passport ON + photo uploaded: the student's passport is shown", 'class="rs-passport has-photo"><img src="data:image/png;base64' in sheet())
+def linked(prefix):
+    """On screen the image is a link; follow it and return the image bytes."""
+    m = re.search(prefix + r'src="(/screen-media/[^"]+)"', sheet())
+    return a_c.get(m.group(1)).data if m else b""
+
+
+check("passport ON + photo uploaded: the student's passport is shown",
+      linked('class="rs-passport has-photo"><img ') == open(os.path.join(A.STUDENT_PHOTOS_DIR, run_photo), "rb").read())
 check("passport appears in the printed page too", 'has-photo"><img src="data:image' in html(a_c.get(f"/result/1/print?term_id={term_id}")))
 pdf_on = a_c.get(f"/result/1/pdf?term_id={term_id}").data
 rds(a_c, [k for k in RES_ON if k != "show_passport"])
@@ -400,7 +407,7 @@ os.makedirs(A.INSTANCE_DIR, exist_ok=True)
 b = io.BytesIO(); Image.new("RGB", (200, 80), (200, 30, 30)).save(b, "PNG")
 open(os.path.join(A.INSTANCE_DIR, "logo_test.png"), "wb").write(b.getvalue())
 run("UPDATE schools SET logo_filename='logo_test.png' WHERE id=1")
-check("logo ON + uploaded: the school's own logo appears", 'class="rs-logo" src="data:image/png' in sheet())
+check("logo ON + uploaded: the school's own logo appears", linked('class="rs-logo" ') == b.getvalue())
 check("logo keeps its aspect ratio (CSS never forces both width and height)", re.search(r"\.rs-logo\{[^}]*max-height:26mm;max-width:30mm;width:auto;height:auto;object-fit:contain", open(os.path.join(ROOT, "static/css/result-sheet.css")).read()) is not None)
 pdf_logo_on = a_c.get(f"/result/1/pdf?term_id={term_id}").data
 rds(a_c, [k for k in RES_ON if k != "show_logo"])
