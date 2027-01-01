@@ -41,4 +41,7 @@
     </table></div>
 </div>
 {% block extra_scripts %}<script src="{{ url_for('static', filename='js/table-filter.js') }}"></script><script src="{{ url_for('static', filename='js/serial-number.js') }}"></script>{% endblock %}
+<script>document.addEventListener('click',function(e){var a=e.target.closest&&e.target.closest('a[href*="/results_p"]');if(!a)return;
+if(a.dataset.busy){e.preventDefault();return;}a.dataset.busy='1';var t=a.textContent;a.textContent='Preparing…';a.setAttribute('aria-busy','true');
+setTimeout(function(){delete a.dataset.busy;a.textContent=t;a.removeAttribute('aria-busy');},8000);});</script>
 {% endblock %}

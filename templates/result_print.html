@@ -21,6 +21,7 @@
 </span>
 <button type="button" id="rsPrint">Print</button>{% if request.args.get('save') %}<button type="button" id="rsSave">Download PDF</button>{% else %}<a href="{{ pdf_url }}" id="rsDownload">Download PDF</a>{% endif %}<a href="{{ back_url }}">Close</a></div>
 {% if request.args.get('save') %}<div class="no-print" style="padding:8px 16px;text-align:center;background:#fff3cd;color:#664d03;font:600 13px Arial">To download: in the print window, choose &ldquo;Save as PDF&rdquo; as the printer.</div>{% endif %}
+{% if sheets %}<div class="no-print" id="rsStatus" role="status" style="padding:8px 16px;text-align:center;background:#e8f1ff;color:#0b2a6f;font:600 13px Arial">Preparing {{ sheets|length }} result sheets…</div>{% endif %}
 <div class="rs-wrap">{% if sheets %}{% for sheet in sheets %}<div class="rs-page">{{ sheet|safe }}</div>{% endfor %}{% else %}{% include "_result_sheet.html" %}{% endif %}</div>
 <script>
 /* Page & print settings, from the school's Result Display Settings:
@@ -150,7 +151,17 @@ function imagesReady(){   // never print before the logo, passport and signature
     return new Promise(function(r){i.addEventListener('load',r);i.addEventListener('error',r);setTimeout(r,4000);});
   }));
 }
-function doPrint(){
+function imagesReady(){return Promise.all([].map.call(document.images,function(i){
+  if(i.complete)return Promise.resolve(i.naturalWidth>0);
+  return new Promise(function(ok){i.onload=function(){ok(true)};i.onerror=function(){ok(false)};setTimeout(function(){ok(false)},20000);});}));}
+var rsBusy=false;
+function doPrint(){if(rsBusy)return;rsBusy=true;
+  imagesReady().then(function(r){var bad=r.filter(function(x){return !x}).length,st=document.getElementById('rsStatus');
+    var n=document.querySelectorAll('.rs-sheet').length;
+    if(st)st.textContent=bad?(bad+' picture(s) did not load (a photo, logo or signature). Reload the page to try again.'):(n+' result sheets ready.');
+    if(bad&&!window.confirm(bad+' picture(s) did not load. Print anyway?')){rsBusy=false;return;}
+    doPrintNow();rsBusy=false;},function(){rsBusy=false;});}
+function doPrintNow(){
   imagesReady().then(function(){fit();window.print();});
 }
 var mEl=document.getElementById('rsFontMinus'),pEl=document.getElementById('rsFontPlus'),rEl=document.getElementById('rsFontReset'),prEl=document.getElementById('rsPrint');
@@ -161,7 +172,7 @@ if(prEl)prEl.addEventListener('click',doPrint);
 var svEl=document.getElementById('rsSave');if(svEl)svEl.addEventListener('click',doPrint);
 window.addEventListener('load',function(){fit();updateControls();});
 window.addEventListener('beforeprint',fit);window.addEventListener('resize',fit);
-{% if autoprint %}window.addEventListener('load',function(){setTimeout(doPrint,350);});{% endif %}
+{% if autoprint %}window.addEventListener('load',function(){setTimeout(doPrint,50);});{% endif %}
 })();
 </script>
 </body></html>
