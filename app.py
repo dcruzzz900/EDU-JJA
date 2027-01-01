@@ -125,13 +125,15 @@ def _live_scale_override(data):
         rs["font_scale_factor"] = (rs.get("font_scale_factor") or 1.0) * scale
 
 
-def build_result_pdf(data, term, **kw):
+def build_result_pdf(data, term, fallback=True, **kw):
     """Preview = Print = PDF: the PDF is the print page, printed by Chromium. Falls back to the old builder only if
     no Chromium is installed on the host."""
     _live_scale_override(data)
     pdfs = html_pdf.render_documents(app, _session_for_pdf(), _html_sheets([data], term))
     if pdfs:
         return io.BytesIO(pdfs[0])
+    if not fallback:
+        return None      # the caller opens the print page instead, so Download never has a different layout from Print
     return _reportlab_result_pdf(data, term, **kw)
 
 
@@ -5633,7 +5635,9 @@ def parent_result_pdf(student_id,term_id):
     if not child or not term or not result_class_published(conn, current_school_id(), cls_for_term, term_id):
         conn.close(); flash("That published result is not available.","error"); return redirect(url_for("parent_children_page"))
     data=build_result_data(conn,student_id,term_id); school=get_school(conn,current_school_id()); logo_path=_stored_path(NS_LOGOS,school["logo_filename"]) if school else None
-    conn.close(); buf=build_result_pdf(data,term,school_name=school["name"],logo_path=logo_path,student_full_name=student_full_name,font_choice=school["pdf_font"],accent_color=school["result_accent_color"] or "#0b2a6f",name_align=school["name_align"])
+    conn.close(); buf=build_result_pdf(data,term,fallback=False,school_name=school["name"],logo_path=logo_path,student_full_name=student_full_name,font_choice=school["pdf_font"],accent_color=school["result_accent_color"] or "#0b2a6f",name_align=school["name_align"])
+    if buf is None:
+        return redirect(url_for("parent_result_print",student_id=student_id,term_id=term_id,auto=1,save=1))
     return pdf_response(buf,f"result_{child['admission_no']}_{term['name']}.pdf".replace(" ","_").replace("/","-"))
 
 @app.route("/parent/children/<int:student_id>/attendance")
@@ -9423,13 +9427,15 @@ def result_pdf(student_id):
         principal_signature = {"path": _stored_path(NS_SIGNATURES, u["signature_filename"]), "name": u["name"]}
     conn.close()
     buf = build_result_pdf(
-        data, term, school_name=school["name"] if school else None,
+        data, term, fallback=False, school_name=school["name"] if school else None,
         logo_path=logo_path, student_full_name=student_full_name,
         font_choice=school["pdf_font"] if school else "Helvetica",
         accent_color=school["result_accent_color"] if school and school["result_accent_color"] else "#0b2a6f",
         name_align=school["name_align"] if school else None,
         teacher_signature=teacher_signature, principal_signature=principal_signature,
     )
+    if buf is None:
+        return redirect(url_for("result_print", student_id=student_id, term_id=term["id"], auto=1, save=1))
     fname = f"result_{data['student']['admission_no']}_{term['name']}.pdf".replace(" ", "_").replace("/", "-")
     return pdf_response(buf, fname)
 
@@ -11128,9 +11134,11 @@ def student_result_pdf(term_id):
     school = get_school(conn, session["school_id"])
     logo_path = _stored_path(NS_LOGOS, school["logo_filename"]) if school else None
     conn.close()
-    buf = build_result_pdf(data, term, school_name=school["name"] if school else None,
+    buf = build_result_pdf(data, term, fallback=False, school_name=school["name"] if school else None,
                             logo_path=logo_path, student_full_name=student_full_name,
                             font_choice=school["pdf_font"] if school else "Helvetica")
+    if buf is None:
+        return redirect(url_for("student_result_print", term_id=term_id, auto=1, save=1))
     fname = f"result_{data['student']['admission_no']}_{term['name']}.pdf".replace(" ", "_").replace("/", "-")
     return pdf_response(buf, fname)
 
