@@ -307,7 +307,10 @@ self.addEventListener('message', (event) => {
    Links that look like actions (delete, approve, export, logout ...) are never fetched. */
 const SKIP_LINK = /(logout|delete|remove|approve|publish|activate|reset|export|download|print|backup|restore|impersonate|toggle|lock|send|clear|purge|\.(pdf|xlsx?|csv|zip|docx?)(\?|$))/i;
 const BLOCK_PATH = /^\/(api\/|login|logout|platform|static\/|student\/|parent\/|school-logo|manifest|service-worker|offline)/;
-const MAX_PAGES = 600, MAX_DEPTH = 3, CONCURRENCY = 6;
+// Found links that are never downloaded ahead of time: PDF makers, print views, job pages and each student's profile (heavy to build).
+// A profile the person actually opens is still saved for offline use.
+const SKIP_HEAVY = /(pdf(\/|\?|_|$)|_print\b|\/students\/\d+\/profile|\/pdf-jobs?\/|background=1)/i;
+const MAX_PAGES = 600, MAX_DEPTH = 3, CONCURRENCY = 2;
 async function broadcast(msg) { for (const c of await self.clients.matchAll({ includeUncontrolled: true })) c.postMessage(msg); }
 
 async function fetchAsset(a, stat) {
@@ -367,7 +370,7 @@ async function prepare(seed, fp) {
           for (const m of html.matchAll(/(?:href|src)="([^"#]+)"/g)) {
             const h = m[1].replace(/&amp;/g, '&');
             if (/^\/static\//.test(h) || EXTERNAL_HOSTS.test(h)) assets.add(h);
-            else if (job.depth < MAX_DEPTH && h.startsWith('/') && !h.startsWith('//') && !SKIP_LINK.test(h)) add(h, job.depth + 1);
+            else if (job.depth < MAX_DEPTH && h.startsWith('/') && !h.startsWith('//') && !SKIP_LINK.test(h) && !SKIP_HEAVY.test(h)) add(h, job.depth + 1);
           }
           for (const m of html.matchAll(/<link[^>]+href="(https:\/\/fonts\.googleapis\.com[^"]+)"/g)) assets.add(m[1].replace(/&amp;/g, '&'));
         } else failed++;
