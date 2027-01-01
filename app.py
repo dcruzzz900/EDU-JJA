@@ -132,7 +132,7 @@ def build_result_pdf(data, term, fallback=True, **kw):
     pdfs = html_pdf.render_documents(app, _session_for_pdf(), _html_sheets([data], term))
     if pdfs:
         return io.BytesIO(pdfs[0])
-    if not fallback:
+    if not fallback and os.environ.get("PDF_DOWNLOAD_FALLBACK") != "drawn":      # "drawn" restores the old server-drawn file
         return None      # the caller opens the print page instead, so Download never has a different layout from Print
     return _reportlab_result_pdf(data, term, **kw)
 
@@ -1585,7 +1585,7 @@ TEACHING_ONLY_ROLES = {"Teacher", "Subject Teacher", "Class Teacher / Form Teach
 # Every staff route that sends or prints a result sheet, broadsheet or result report. Enforced centrally in _guard_result_downloads().
 RESULT_DOWNLOAD_ENDPOINTS = frozenset({
     "broadsheet_pdf", "broadsheet_print", "result_pdf", "result_print", "cumulative_result_pdf", "cumulative_result_print",
-    "class_results_pdf", "pdf_job_page", "pdf_job_status", "pdf_job_download", "pdf_job_retry", "student_profile_pdf",
+    "class_results_pdf", "class_results_print", "pdf_job_page", "pdf_job_status", "pdf_job_download", "pdf_job_retry", "student_profile_pdf",
     "report_broadsheet", "report_subject_performance", "report_student_history",
 })
 
@@ -10037,6 +10037,12 @@ def class_results_pdf(class_id):
         conn.close()
         flash("No students found for this class/term.", "error")
         return redirect(url_for("class_results_list", class_id=class_id, term_id=term["id"]))
+    # Download must look like Print: when the server would have to draw the sheets itself (no browser, or a big class on a
+    # small instance), open the print page so the user's own browser saves the PDF.
+    if os.environ.get("PDF_DOWNLOAD_FALLBACK") != "drawn" and (
+            pdf_batches.use_simple_renderer(len(students)) or not html_pdf.engine_available()):
+        conn.close()
+        return redirect(url_for("class_results_print", class_id=class_id, term_id=term["id"], auto=1, save=1))
     if pdf_background_wanted(len(students)):
         conn.close()
         return enqueue_pdf_job("class_results", f"all_results_{class_row['name']}_{term['name']}.pdf".replace(" ", "_"),
@@ -10068,6 +10074,46 @@ def class_results_pdf(class_id):
     )
     buf = build_class_results_pdf(data_list, term, **render_args)
     return send_file(buf, mimetype="application/pdf", as_attachment=True, download_name=fname)
+
+
+@app.route("/class/<int:class_id>/results_print")
+@login_required()
+def class_results_print(class_id):
+    """Every student's result on one page, using the same sheet, CSS and fit script as the single print view."""
+    conn = get_db()
+    denied = require_class_result_access(conn, class_id)
+    if denied:
+        conn.close()
+        return denied
+    term = resolve_term(conn, request.args.get("term_id", type=int))
+    if not term:
+        conn.close()
+        flash("No term set yet.", "error")
+        return redirect(url_for("dashboard"))
+    students = conn.execute(
+        "SELECT s.id FROM students s "
+        "LEFT JOIN enrollments e ON e.student_id = s.id AND e.session_id = ? "
+        "WHERE COALESCE(e.class_id, s.class_id) = ? AND s.is_active=1 ORDER BY s.last_name",
+        (term["session_id"], class_id),
+    ).fetchall()
+    class_row = conn.execute("SELECT * FROM classes WHERE id=?", (class_id,)).fetchone()
+    if not students:
+        conn.close()
+        flash("No students found for this class/term.", "error")
+        return redirect(url_for("class_results_list", class_id=class_id, term_id=term["id"]))
+    sheets, first = [], None
+    with reuse_calculations({}):
+        for row in students:
+            data = build_result_data(conn, row["id"], term["id"])
+            first = first or data
+            sheets.append(render_template("_result_sheet.html", term=term, student_full_name=student_full_name, **data))
+    conn.close()
+    back_url = url_for("class_results_list", class_id=class_id, term_id=term["id"])
+    context = dict(first, term=term, student_full_name=student_full_name, sheets=sheets,
+                   page_title=f"{class_row['name']} — {term['name']} Results",
+                   pdf_url=url_for("class_results_pdf", class_id=class_id, term_id=term["id"]),
+                   back_url=back_url, autoprint=request.args.get("auto") == "1")
+    return render_template("result_print.html", **context)
 
 
 @app.route("/classes")

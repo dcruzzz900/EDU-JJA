@@ -21,7 +21,7 @@ import time
 MONITORED = frozenset({
     "result", "broadsheet", "result_display_settings", "result_display_settings_preview", "score_overview",
     "student_profile", "student_self_profile", "staff_profile", "my_profile",
-    "result_pdf", "result_print", "broadsheet_pdf", "broadsheet_print", "class_results_pdf", "cumulative_result_pdf",
+    "result_pdf", "result_print", "broadsheet_pdf", "broadsheet_print", "class_results_pdf", "class_results_print", "cumulative_result_pdf",
     "student_result_pdf", "parent_result_pdf", "pdf_job_page", "pdf_job_status", "pdf_job_download", "pdf_job_retry",
 })
 QUIET = frozenset({"pdf_job_status"})          # polled every few seconds: only logged when slow or failed
