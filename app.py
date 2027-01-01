@@ -1,4 +1,4 @@
-from flask import (
+from flask import (has_request_context,
     Flask, render_template, request, redirect, url_for, session, flash,
     send_file, send_from_directory, g, jsonify, make_response, got_request_exception, abort,
 )
@@ -68,6 +68,18 @@ def _html_sheets(data_list, term):
         docs.append(render_template("result_print.html", term=term, student_full_name=student_full_name, pdf_url="", back_url="",
                                     autoprint=False, **data))
     return docs
+
+
+def _class_sheets_context(data_list, term):
+    """Template context for many sheets in ONE document: the same partial, stylesheet and fit script as a single print."""
+    sheets, first = [], None
+    shared = {}
+    app.update_template_context(shared)          # page-chrome values (theme, badges ...) once, not once per student
+    sheet = app.jinja_env.get_template("_result_sheet.html")
+    for data in data_list:
+        first = first or data
+        sheets.append(sheet.render({**shared, "term": term, "student_full_name": student_full_name, **data}))
+    return dict(first, term=term, student_full_name=student_full_name, sheets=sheets)
 
 
 def _cumulative_html_sheet(data, academic_session, selected_term, rs):
@@ -175,7 +187,8 @@ def build_class_results_pdf(data_list, term, **kw):
         return _reportlab_class_pdf(list(data_list), term, **kw)
     job = request.environ.get(PDF_RENDER_MARK) or {}             # set when the background worker is rendering
     session_copy = _session_for_pdf()
-    out = pdf_batches.render(data_list, html_for=lambda batch: _html_sheets(batch, term),
+    out = pdf_batches.render(data_list, html_for=lambda batch: [render_template("result_print.html", page_title=term["name"], pdf_url="", back_url="",
+                                                                     autoprint=False, **_class_sheets_context(batch, term))],
                              render_documents=lambda docs: html_pdf.render_documents(app, session_copy, docs),
                              parts_dir=job.get("parts_dir"), job_id=job.get("job_id"), progress=job.get("progress"))
     if out:
@@ -410,6 +423,47 @@ class _PrepareLeavesSessionAlone:
 
 
 app.wsgi_app = _PrepareLeavesSessionAlone(app.wsgi_app)
+
+
+@app.before_request
+def _prepare_skips_heavy_pages():
+    """The offline download must never build PDFs, queue PDF jobs or calculate every student's profile. Answering here also
+    protects devices that still run an older service worker."""
+    if request.headers.get("X-SH-Prepare") == "1":
+        name = request.endpoint or ""
+        if name.endswith(("_pdf", "_print")) or name.startswith("pdf_job") or name == "student_profile":
+            return "", 204
+
+
+class _SharedReadConnection:
+    """One connection for the small reads that surround every page (school name, menu, badges). close() only ends the
+    transaction; the real connection is closed when the request ends."""
+    def __init__(self, real):
+        self._real = real
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def close(self):
+        with contextlib.suppress(Exception):
+            self._real.rollback()
+
+
+def render_db():
+    """For read-only helpers that run while a page is drawn. Never use it for writing."""
+    if not has_request_context():
+        return get_db()
+    shared = g.get("_render_db")
+    if shared is None:
+        shared = g._render_db = _SharedReadConnection(get_db())
+    return shared
+
+
+@app.teardown_request
+def _close_render_db(_exc):
+    shared = g.pop("_render_db", None)
+    if shared is not None:
+        shared._real.close()
 
 # Cookie hardening. SameSite=Lax is safe for this app everywhere. "Secure"
 # (send the cookie only over HTTPS) is opt-in so a plain-http local test still
@@ -949,7 +1003,7 @@ def _public_auth_school(conn=None):
     if g.get("portal_school") is not None:
         return g.portal_school
     own_conn = conn is None
-    conn = conn or get_db()
+    conn = conn or render_db()
     try:
         sid = session.get("school_id")
         if sid:
@@ -1059,7 +1113,7 @@ def inject_custom_background():
     dash = auth = None
     try:
         if session.get("school_id"):
-            conn = get_db()
+            conn = render_db()
             dash = _school_bg(get_school(conn, session["school_id"]))
             conn.close()
         else:
@@ -1623,7 +1677,7 @@ def result_downloads_allowed():
         return False
     cached = getattr(g, "_result_downloads_ok", None)
     if cached is None:
-        conn = get_db()
+        conn = render_db()
         try:
             cached = bool(user_can_download_results(conn, session.get("user_id"), current_school_id(), session.get("role")))
         finally:
@@ -1799,7 +1853,7 @@ def menu_access():
         uid, school_id = session.get("user_id"), session.get("school_id")
         access = {"my_class": False, "attendance": False, "workflow": session.get("role") in ("admin", "sub_admin")}
         if uid and school_id:
-            conn = get_db()
+            conn = render_db()
             try:
                 access["my_class"] = bool(teacher_assigned_classes(conn, school_id, uid))
                 access["attendance"] = bool(form_teacher_class_ids(conn, uid))
@@ -1823,7 +1877,7 @@ def inject_time_greeting():
     tz = None
     try:
         if session.get("school_id"):
-            conn = get_db()
+            conn = render_db()
             try:
                 row = conn.execute("SELECT timezone FROM schools WHERE id=?", (session["school_id"],)).fetchone()
             finally:
@@ -1840,7 +1894,7 @@ def inject_me_avatar():
     """The signed-in user's passport (if any) for the dashboard header; clicking it opens their profile."""
     try:
         if session.get("student_id") and session.get("role") == "student":
-            conn = get_db()
+            conn = render_db()
             try:
                 r = conn.execute("SELECT first_name, last_name, photo_filename FROM students WHERE id=? AND school_id=?", (session["student_id"], session.get("school_id"))).fetchone()
             finally:
@@ -1850,7 +1904,7 @@ def inject_me_avatar():
                                       "photo_url": url_for("student_self_photo") if r["photo_filename"] else None,
                                       "profile_url": url_for("student_self_profile")}}
         elif session.get("user_id") and session.get("school_id"):
-            conn = get_db()
+            conn = render_db()
             try:
                 r = conn.execute("SELECT name, photo_filename FROM users WHERE id=? AND school_id=?", (session["user_id"], session.get("school_id"))).fetchone()
             finally:
@@ -1966,7 +2020,7 @@ def get_ui_pref():
     if not actor:
         return pref
     try:
-        conn = get_db()
+        conn = render_db()
         row = conn.execute("SELECT theme, font_scale FROM ui_preferences WHERE kind=? AND actor_id=?", actor).fetchone()
         conn.close()
         if row:
@@ -2072,7 +2126,7 @@ def api_preferences():
 @app.context_processor
 def inject_school_settings():
     if "school_id" in session:
-        conn = get_db()
+        conn = render_db()
         school = get_school(conn, session["school_id"])
         conn.close()
         if school:
@@ -2112,17 +2166,17 @@ def inject_school_settings():
 def inject_unread_notifications():
     count = 0
     if "user_id" in session:
-        conn = get_db()
+        conn = render_db()
         row = conn.execute("SELECT last_notification_seen_id FROM users WHERE id=?", (session["user_id"],)).fetchone()
         count = get_unread_notification_count(conn, row["last_notification_seen_id"] if row else 0, session.get("role"), session.get("school_id"), user_id=session.get("user_id"))
         conn.close()
     elif "student_id" in session:
-        conn = get_db()
+        conn = render_db()
         row = conn.execute("SELECT last_notification_seen_id FROM students WHERE id=?", (session["student_id"],)).fetchone()
         count = get_unread_notification_count(conn, row["last_notification_seen_id"] if row else 0, "student", session.get("school_id"))
         conn.close()
     elif "parent_id" in session:
-        conn = get_db()
+        conn = render_db()
         row = conn.execute("SELECT last_notification_seen_id FROM parent_accounts WHERE id=?", (session["parent_id"],)).fetchone()
         count = get_unread_notification_count(conn, row["last_notification_seen_id"] if row else 0, "parent", session.get("school_id"))
         conn.close()
@@ -8281,6 +8335,18 @@ def _memo(key, compute):
     return cache[key]
 
 
+_get_school_uncached, _term_sequence_next_uncached = get_school, term_sequence_next
+
+
+def get_school(conn, school_id):
+    # read once per bulk operation (inside reuse_calculations); every other caller reads the database as before
+    return _memo(("school", school_id), lambda: _get_school_uncached(conn, school_id))
+
+
+def term_sequence_next(conn, term):
+    return _memo(("next_term", term["id"]), lambda: _term_sequence_next_uncached(conn, term))
+
+
 def load_grade_bands(conn, school_id):
     return _memo(("bands", school_id), lambda: conn.execute(
         "SELECT grade, remark, min_score, max_score FROM grade_scale WHERE school_id=?", (school_id,)).fetchall())
@@ -10101,16 +10167,11 @@ def class_results_print(class_id):
         conn.close()
         flash("No students found for this class/term.", "error")
         return redirect(url_for("class_results_list", class_id=class_id, term_id=term["id"]))
-    sheets, first = [], None
     with reuse_calculations({}):
-        for row in students:
-            data = build_result_data(conn, row["id"], term["id"])
-            first = first or data
-            sheets.append(render_template("_result_sheet.html", term=term, student_full_name=student_full_name, **data))
+        context = _class_sheets_context((build_result_data(conn, row["id"], term["id"]) for row in students), term)
     conn.close()
     back_url = url_for("class_results_list", class_id=class_id, term_id=term["id"])
-    context = dict(first, term=term, student_full_name=student_full_name, sheets=sheets,
-                   page_title=f"{class_row['name']} — {term['name']} Results",
+    context.update(page_title=f"{class_row['name']} — {term['name']} Results",
                    pdf_url=url_for("class_results_pdf", class_id=class_id, term_id=term["id"]),
                    back_url=back_url, autoprint=request.args.get("auto") == "1")
     return render_template("result_print.html", **context)
