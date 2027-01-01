@@ -1,4 +1,4 @@
-"""Broadsheet on A3 landscape: DATA PROVIDER, PAGINATION PLANNER and the ReportLab drawing of the planned pages.
+"""Broadsheet on A3 (or larger) landscape: DATA PROVIDER, PAGINATION PLANNER and the ReportLab drawing of the planned pages.
 
 database -> Result Engine (build_broadsheet_data) -> prepare() -> plan() -> verify() -> page renderer -> print / PDF
 
@@ -15,15 +15,16 @@ import os
 from dataclasses import dataclass
 
 from reportlab.lib import colors
-from reportlab.lib.pagesizes import A3, landscape
 from reportlab.lib.units import mm
 from reportlab.pdfbase.pdfmetrics import stringWidth
 from reportlab.pdfgen import canvas as pdfcanvas
 
-PAGE_W, PAGE_H, MARGIN = 420.0, 297.0, 8.0
-CONTENT_W, CONTENT_H = PAGE_W - 2 * MARGIN, PAGE_H - 2 * MARGIN - 1.0      # 1 mm spare so a browser never spills over
+MARGIN = 8.0
 FOOTER_H = 6.0
 PT = 0.3528                                                                 # millimetres per point
+# Landscape (width, height) in mm, smallest first. All subjects go across ONE sheet: text shrinks first, then the paper grows.
+PAPERS = (("A3", 420.0, 297.0), ("A2", 594.0, 420.0), ("A1", 841.0, 594.0), ("A0", 1189.0, 841.0))
+MIN_SCALE = 0.66                                                            # 9 pt x 0.66 = about 6 pt, the smallest we print
 
 
 class LayoutError(Exception):
@@ -134,22 +135,39 @@ def prepare(*, rs, class_row, term, subjects, rows, student_name, use_ca3):
 
 
 def plan(data, scale=1.0):
-    """Which students and which subject groups go on each page. Deterministic for the same data and scale."""
-    k = max(0.85, min(1.3, float(scale or 1.0)))
+    """The smallest paper that takes every subject side by side at a readable size. Deterministic for the same data and scale."""
+    wanted = max(0.85, min(1.3, float(scale or 1.0)))
+    steps = [wanted]
+    while steps[-1] > MIN_SCALE:
+        steps.append(max(MIN_SCALE, round(steps[-1] - 0.02, 2)))
+    for paper in PAPERS:
+        for k in steps:
+            try:
+                layout = _plan_on(data, k, *paper)
+            except LayoutError:
+                continue
+            if layout["meta"]["horizontal_pages"] == 1:
+                return layout
+    return _plan_on(data, MIN_SCALE, *PAPERS[-1])          # more subjects than even A0 holds: split, never drop any
+
+
+def _plan_on(data, k, paper, page_w, page_h):
+    """Which students and which subject groups go on each page of this paper at this text scale."""
+    content_w, content_h = page_w - 2 * MARGIN, page_h - 2 * MARGIN - 1.0
     size, line_h = 9.0 * k, 3.9 * k
     students = data["students"]
     adm_w = min(34 * k, max(20 * k, max(text_mm(s.admission, size) for s in students) + 3))
     fixed = (("S/N", 10 * k), ("Adm. No.", adm_w), ("Student Name", 58 * k))
-    room = CONTENT_W - sum(w for _h, w in fixed)
+    room = content_w - sum(w for _h, w in fixed)
     groups = []
     for position, (key, title, heads) in enumerate(data["subjects"]):
         widths = []
         for i, head in enumerate(heads):
             longest = max(text_mm(s.cells[position][1][i], size, True) for s in students)
-            widths.append(max(longest + 2.0, text_mm(head, size, True) + 2.0, (10.5 if key != "summary" else 15) * k))
+            widths.append(max(longest + 1.4, text_mm(head, size, True) + 1.4, (10.5 if key != "summary" else 15) * k))
         group = Group(key, title, tuple(heads), tuple(widths))
         if group.width > room:
-            raise LayoutError(f"The columns for {title} are too wide to fit on an A3 page.")
+            raise LayoutError(f"The columns for {title} are too wide to fit on an {paper} page.")
         groups.append(Group(key, title, group.heads, group.widths, wrap(title, group.width - 2, size, True)))
     across, current, used = [], [], 0.0
     for group in groups:
@@ -160,17 +178,17 @@ def plan(data, scale=1.0):
         used += group.width
     across.append(tuple(current))
 
-    contact_lines = wrap(data["header"]["contact"], CONTENT_W - 60, 9 * k) if data["header"]["contact"] else ()
+    contact_lines = wrap(data["header"]["contact"], content_w - 60, 9 * k) if data["header"]["contact"] else ()
     header_h = (25 + 4 * len(contact_lines) + (4 if data["header"]["motto"] else 0)) * k
     title_h = max(len(g.title_lines) for g in groups) * line_h + 2.2
     sub_h = 6.0 * k
-    body_h = CONTENT_H - header_h - title_h - sub_h - FOOTER_H
+    body_h = content_h - header_h - title_h - sub_h - FOOTER_H
     down, block, filled = [], [], 0.0
     for s in students:
         name_lines, adm_lines = wrap(s.name, fixed[2][1] - 2, size), wrap(s.admission, adm_w - 2, size)
         height = max(6.2 * k, max(len(name_lines), len(adm_lines)) * line_h + 1.6)
         if height > body_h:
-            raise LayoutError("There is not enough space on an A3 page for one student's row.")
+            raise LayoutError(f"There is not enough space on an {paper} page for one student's row.")
         if block and filled + height > body_h:
             down.append(tuple(block))
             block, filled = [], 0.0
@@ -184,9 +202,9 @@ def plan(data, scale=1.0):
         for h, section in enumerate(across, 1):
             pages.append({"number": len(pages) + 1, "v": v, "h": h, "groups": section, "rows": block,
                           "footer": f"Page {len(pages) + 1} of {total}  ·  Students {block[0]['student'].number}-{block[-1]['student'].number} of {len(students)}"
-                                    f"  ·  Subject section {h} of {len(across)}"})
+                                    f"{f'  ·  Subject section {h} of {len(across)}' if len(across) > 1 else ''}"})
     fingerprint = hashlib.sha256(repr((data["header"], students, data["subjects"], k)).encode("utf-8")).hexdigest()[:12]
-    meta = {"document_id": fingerprint, "session": data["session"], "term": data["term"], "class": data["class"], "paper": "A3",
+    meta = {"document_id": fingerprint, "session": data["session"], "term": data["term"], "class": data["class"], "paper": paper, "page_w": page_w, "page_h": page_h,
             "orientation": "landscape", "horizontal_pages": len(across), "vertical_pages": len(down), "total_pages": total}
     layout = {"pages": pages, "fixed": fixed, "size": round(size, 2), "line_h": round(line_h, 3), "header_h": round(header_h, 3),
               "title_h": round(title_h, 3), "sub_h": round(sub_h, 3), "scale": k, "contact_lines": contact_lines, "meta": meta}
@@ -211,16 +229,18 @@ def cell_values(row, group):
 def draw_pdf(data, layout, logo_path=None):
     """The same planned pages drawn with ReportLab (used when no browser is available to print the HTML pages)."""
     out = io.BytesIO()
-    c = pdfcanvas.Canvas(out, pagesize=landscape(A3), invariant=1)
+    page_w, page_h = layout["meta"]["page_w"], layout["meta"]["page_h"]
+    content_w = page_w - 2 * MARGIN
+    c = pdfcanvas.Canvas(out, pagesize=(page_w * mm, page_h * mm), invariant=1)
     c.setTitle(f"Broadsheet - {data['class']} - {data['session']} {data['term']}")
     accent = colors.HexColor(data["accent"])
     size, line_h, k = layout["size"], layout["line_h"], layout["scale"]
-    y_of = lambda top: (PAGE_H - MARGIN - top) * mm
+    y_of = lambda top: (page_h - MARGIN - top) * mm
 
     def centred(text, top, points, bold=False, colour=colors.black):
         c.setFillColor(colour)
         c.setFont("Helvetica-Bold" if bold else "Helvetica", points)
-        c.drawCentredString(PAGE_W / 2 * mm, y_of(top), text)
+        c.drawCentredString(page_w / 2 * mm, y_of(top), text)
 
     def box(x, top, w, h, lines, bold=False, align="center", fill=None, colour=colors.black):
         c.setStrokeColor(colors.HexColor("#777777"))
@@ -258,7 +278,7 @@ def draw_pdf(data, layout, logo_path=None):
         centred(head["line"], top, 10 * k, True)
 
         table_w = sum(w for _h, w in layout["fixed"]) + sum(g.width for g in page["groups"])
-        x0, y = (CONTENT_W - table_w) / 2, layout["header_h"]
+        x0, y = (content_w - table_w) / 2, layout["header_h"]
         x = x0
         for title, w in layout["fixed"]:
             box(x, y, w, layout["title_h"] + layout["sub_h"], [title], True, fill=accent, colour=colors.white)
@@ -285,7 +305,7 @@ def draw_pdf(data, layout, logo_path=None):
             y += h
         c.setFont("Helvetica", 8)
         c.setFillColor(colors.HexColor("#444444"))
-        c.drawRightString((PAGE_W - MARGIN) * mm, (MARGIN + 1.5) * mm, page["footer"])
+        c.drawRightString((page_w - MARGIN) * mm, (MARGIN + 1.5) * mm, page["footer"])
         c.showPage()
     c.save()
     out.seek(0)
