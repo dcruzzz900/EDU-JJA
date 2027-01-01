@@ -549,7 +549,7 @@ check("a result with 27 subjects is never cut off -- it may span more than one p
 bp = html(a_c.get(f"/broadsheet/1/print?term_id={term_id}"))
 check("Print Broadsheet page renders the broadsheet", 'class="bs-page"' in bp and "Broadsheet" in bp and "Chinedu" in bp)
 check("it contains only the broadsheet (no navigation, sidebar, buttons, forms)", all(w not in bp for w in ("app-sidebar", "topbar", "csrf_token", "top-search", "<form", "Dashboard")), [w for w in ("app-sidebar", "topbar", "csrf_token", "<form", "Dashboard") if w in bp])
-check("landscape A3 print rules", "A3 landscape" in bp and "@media print" in bp and ".bs-toolbar{display:none}" in bp)
+check("landscape print rules (A3, or a larger sheet given in mm for many subjects)", ("A3 landscape" in bp or "@page{size:594" in bp or "@page{size:841" in bp or "@page{size:1189" in bp) and "@media print" in bp and ".bs-toolbar{display:none}" in bp)
 check("the screen broadsheet's Print button now opens the dedicated page", "broadsheet/1/print" in html(a_c.get(f"/broadsheet/1?term_id={term_id}")) and "window.print()" not in html(a_c.get(f"/broadsheet/1?term_id={term_id}")))
 # V154: teachers (including a form teacher) may VIEW their class broadsheet but not print/download it; only School Admin, Principal, Vice Principal and explicitly authorised key office holders may.
 _r = ft.get(f"/broadsheet/1/print?term_id={term_id}")

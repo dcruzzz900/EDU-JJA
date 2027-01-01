@@ -1,4 +1,4 @@
-"""Broadsheet on A3 landscape: header, horizontal / vertical / combined pagination, complete coverage, unchanged marks,
+"""Broadsheet on A3-or-larger landscape: header, all subjects on one sheet width, vertical pagination, complete coverage, unchanged marks,
 both PDF renderers, the print page in a real browser, permissions and error messages."""
 import io, os, re, sys, tempfile, threading
 
@@ -87,13 +87,15 @@ def document(klass):
     return data, layout, subjects, rows
 
 
-expected = {"narrow": (narrow, 1, 1), "wide": (wide, 3, 1), "tall": (tall, 1, 4), "both": (both, 3, 3)}
+# (class, smallest number of pages down); every subject is always on one sheet width
+expected = {"narrow": (narrow, 1), "wide": (wide, 1), "tall": (tall, 2), "both": (both, 1)}
 docs = {}
-for label, (klass, across, down) in expected.items():
+for label, (klass, down) in expected.items():
     data, layout, subjects, rows = docs[label] = document(klass)
     m = layout["meta"]
     shape = (m["horizontal_pages"], m["vertical_pages"])
-    check(f"{label}: pages across/down", (shape[0] >= 2) == (across > 1) and (shape[1] >= 2) == (down > 1) and m["total_pages"] == shape[0] * shape[1], shape)
+    check(f"{label}: one page across", shape[0] == 1 and shape[1] >= down and m["total_pages"] == shape[1], shape)
+    check(f"{label}: text stays at 6pt or more", layout["size"] >= 5.9, layout["size"])
     seen = {}
     for page in layout["pages"]:
         for r in page["rows"]:
@@ -103,11 +105,13 @@ for label, (klass, across, down) in expected.items():
     check(f"{label}: every student-subject block exactly once", set(seen.values()) == {1} and len(seen) == len(rows) * (len(subjects) + 1), len(seen))
     check(f"{label}: order unchanged", [s.id for s in data["students"]] == [r["student"]["id"] for r in rows]
           and [g.key for p in layout["pages"] if p["v"] == 1 for g in p["groups"]][:-1] == [s["id"] for s in subjects])
-    ok = all(L.MARGIN * 0 + sum(w for _h, w in layout["fixed"]) + sum(g.width for g in p["groups"]) <= L.CONTENT_W + 0.01
-             and layout["header_h"] + layout["title_h"] + layout["sub_h"] + sum(r["height"] for r in p["rows"]) + L.FOOTER_H <= L.CONTENT_H + 0.01 for p in layout["pages"])
+    ok = all(L.MARGIN * 0 + sum(w for _h, w in layout["fixed"]) + sum(g.width for g in p["groups"]) <= m["page_w"] - 2 * L.MARGIN + 0.01
+             and layout["header_h"] + layout["title_h"] + layout["sub_h"] + sum(r["height"] for r in p["rows"]) + L.FOOTER_H <= m["page_h"] - 2 * L.MARGIN - 1 + 0.01 for p in layout["pages"])
     check(f"{label}: nothing planned outside the printable area", ok)
     check(f"{label}: deterministic", document(klass)[1]["meta"] == m)
 data, layout, subjects, rows = docs["narrow"]
+check("a small class stays on A3", layout["meta"]["paper"] == "A3", layout["meta"])
+check("17 subjects move to larger paper", docs["wide"][1]["meta"]["paper"] != "A3", docs["wide"][1]["meta"])
 check("header from the school's own settings", data["header"]["school"] == "GOVERNMENT SECONDARY SCHOOL (SNR.)" and data["header"]["motto"] == "Hardwork and Prosperity"
       and "Gonin Gora" in data["header"]["contact"] and "office@school.example" in data["header"]["contact"]
       and "1st Term" in data["header"]["line"] and "NARROW (Arts)" in data["header"]["line"], data["header"])
@@ -121,11 +125,16 @@ def pdf_text(pdf):
     return pages, sizes, [p.extract_text() for p in pages]
 
 
+def paper_of(label):
+    m = docs[label][1]["meta"]
+    return {(round(m["page_w"]), round(m["page_h"]))}
+
+
 def verify_pdf(label, renderer, pdf):
     data, layout, subjects, rows = docs[label]
     pages, sizes, texts = pdf_text(pdf)
     squeeze = lambda s: re.sub(r"\s+", "", s)
-    check(f"{label} {renderer}: A3 landscape", sizes == {(420, 297)}, sizes)
+    check(f"{label} {renderer}: planned paper size", sizes == paper_of(label), sizes)
     check(f"{label} {renderer}: page count matches the plan", len(pages) == layout["meta"]["total_pages"], (len(pages), layout["meta"]["total_pages"]))
     if len(pages) != layout["meta"]["total_pages"]:
         return
@@ -139,13 +148,13 @@ def verify_pdf(label, renderer, pdf):
     check(f"{label} {renderer}: each page carries its own subjects", not titles, titles[:3])
 
 
-for label, (klass, _a, _d) in expected.items():
+for label, (klass, _d) in expected.items():
     r = cl.get(f"/broadsheet/{klass}/pdf?term_id={term}")
     check(f"{label}: download works", r.status_code == 200 and r.data[:4] == b"%PDF", r.status_code)
     if r.status_code == 200:
         verify_pdf(label, "browser" if html_pdf.engine_available() else "reportlab", r.data)
 os.environ["PDF_CLASS_ENGINE"] = "simple"
-for label, (klass, _a, _d) in expected.items():
+for label, (klass, _d) in expected.items():
     verify_pdf(label, "reportlab", cl.get(f"/broadsheet/{klass}/pdf?term_id={term}").data)
 os.environ.pop("PDF_CLASS_ENGINE")
 os.environ["PDF_CLASS_ENGINE"] = "simple"
@@ -185,10 +194,7 @@ if html_pdf.engine_available():
             pg.goto(f"{base}/broadsheet/{both}/print?term_id={term}")
             pg.wait_for_load_state("load")
             zoom = float(pg.evaluate("getComputedStyle(document.querySelector('.bs-sheet')).zoom"))
-            if width >= 800:
-                check(f"screen {width}px: the page fits the window", pg.evaluate("document.documentElement.scrollWidth - innerWidth") <= 2)
-            else:
-                check(f"screen {width}px: shrunk only to a readable limit, then panned", abs(zoom - 0.4) < 0.01, zoom)
+            check(f"screen {width}px: the page fits the window", pg.evaluate("document.documentElement.scrollWidth - innerWidth") <= 2, zoom)
         pg.screenshot(path=os.path.join(tempfile.gettempdir(), "bs_screen.png"))
         pg.emulate_media(media="print")
         clipped = pg.evaluate("""[...document.querySelectorAll('.bs-page')].map(p => {const r=p.getBoundingClientRect(), t=p.querySelector('table').getBoundingClientRect();
@@ -197,7 +203,7 @@ if html_pdf.engine_available():
         check("print: no table leaves its page", all(x["right"] <= 1 and x["bottom"] <= 0 for x in clipped), clipped[:3])
         check("print: no text is cut off inside a cell", sum(x["cells"] for x in clipped) == 0, clipped)
         _pages, sizes, texts = pdf_text(pg.pdf(prefer_css_page_size=True, print_background=True))
-        check("print preview: same A3 pages as the plan", sizes == {(420, 297)} and len(texts) == docs["both"][1]["meta"]["total_pages"], (sizes, len(texts)))
+        check("print preview: same pages as the plan", sizes == paper_of("both") and len(texts) == docs["both"][1]["meta"]["total_pages"], (sizes, len(texts)))
         open(os.path.join(tempfile.gettempdir(), "bs_print.pdf"), "wb").write(pg.pdf(prefer_css_page_size=True, print_background=True))
         browser.close()
     srv.shutdown()
