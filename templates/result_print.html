@@ -17,7 +17,8 @@
   <button type="button" id="rsFontPlus" aria-label="Increase font size">+</button>
   <button type="button" id="rsFontReset" class="rs-font-reset">Reset</button>
 </span>
-<button type="button" id="rsPrint">Print</button><a href="{{ pdf_url }}" id="rsDownload">Download PDF</a><a href="{{ back_url }}">Close</a></div>
+<button type="button" id="rsPrint">Print</button>{% if request.args.get('save') %}<button type="button" id="rsSave">Download PDF</button>{% else %}<a href="{{ pdf_url }}" id="rsDownload">Download PDF</a>{% endif %}<a href="{{ back_url }}">Close</a></div>
+{% if request.args.get('save') %}<div class="no-print" style="padding:8px 16px;text-align:center;background:#fff3cd;color:#664d03;font:600 13px Arial">To download: in the print window, choose &ldquo;Save as PDF&rdquo; as the printer.</div>{% endif %}
 <div class="rs-wrap">{% include "_result_sheet.html" %}</div>
 <script>
 /* Page & print settings, from the school's Result Display Settings:
@@ -157,6 +158,7 @@ if(mEl)mEl.addEventListener('click',function(){step(-1);});
 if(pEl)pEl.addEventListener('click',function(){step(1);});
 if(rEl)rEl.addEventListener('click',function(){live=1;fit();updateControls();});
 if(prEl)prEl.addEventListener('click',doPrint);
+var svEl=document.getElementById('rsSave');if(svEl)svEl.addEventListener('click',doPrint);
 window.addEventListener('load',function(){fit();updateControls();});
 window.addEventListener('beforeprint',fit);window.addEventListener('resize',fit);
 {% if autoprint %}window.addEventListener('load',function(){setTimeout(doPrint,350);});{% endif %}
