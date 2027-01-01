@@ -43,7 +43,7 @@ th,.bs-logo{-webkit-print-color-adjust:exact;print-color-adjust:exact}
 var RS_FONT_SCALE = {{ layout.scale }};   /* the school's font size: already applied by the page planner to text and columns */
 (function(){
   /* On screen only, each A3 page is zoomed to the window so it can be read on a phone; paper and PDF are never scaled. */
-  function fit(){var w=document.documentElement.clientWidth-8;document.querySelectorAll('.bs-sheet').forEach(function(s){s.style.zoom='';var z=w/s.offsetWidth;if(z<1)s.style.zoom=Math.max(.4,z)})}
+  function fit(){var w=Math.max(1,document.documentElement.clientWidth-8);document.querySelectorAll('.bs-sheet').forEach(function(s){s.style.zoom='';var base=s.offsetWidth;var z=Math.min(1,w/base);if(z<1)s.style.zoom=String(z)})}
   function unfit(){document.querySelectorAll('.bs-sheet').forEach(function(s){s.style.zoom=''})}
   window.addEventListener('load',fit);window.addEventListener('resize',fit);window.addEventListener('beforeprint',unfit);window.addEventListener('afterprint',fit);
   function doPrint(){unfit();window.print();}
