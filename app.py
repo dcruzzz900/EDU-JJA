@@ -1,6 +1,6 @@
 from flask import (
     Flask, render_template, request, redirect, url_for, session, flash,
-    send_file, send_from_directory, g, jsonify, make_response,
+    send_file, send_from_directory, g, jsonify, make_response, got_request_exception, abort,
 )
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
@@ -10,13 +10,19 @@ import gzip
 import os
 import csv_import as csvi
 import serial_numbers
+import perf_monitor
+import pdf_batches
+import http_cache
+import config_check
+import screen_media
+import broadsheet_layout
 import signature_render
 import sqlite3
 import io
 import csv as csv_module
 import secrets
-import broadsheet_layout
 import time
+from urllib.parse import urlencode
 import re
 import threading
 import hmac
@@ -42,6 +48,8 @@ from db import (
     generate_signup_code, verify_signup_code,
     TIMEZONE_CHOICES, RESULT_HEADER_LAYOUTS,
 )
+import contextlib
+import contextvars
 import datetime
 import zoneinfo
 import json
@@ -161,10 +169,16 @@ def build_broadsheet_pdf(class_row, term, subjects, rows, **kw):
 
 
 def build_class_results_pdf(data_list, term, **kw):
-    pdfs = html_pdf.render_documents(app, _session_for_pdf(), _html_sheets(data_list, term))
-    if pdfs:
-        return html_pdf.merge(pdfs)
-    return _reportlab_class_pdf(data_list, term, **kw)
+    if pdf_batches.use_simple_renderer(len(data_list)):          # large class on a small instance: no browser needed
+        return _reportlab_class_pdf(list(data_list), term, **kw)
+    job = request.environ.get(PDF_RENDER_MARK) or {}             # set when the background worker is rendering
+    session_copy = _session_for_pdf()
+    out = pdf_batches.render(data_list, html_for=lambda batch: _html_sheets(batch, term),
+                             render_documents=lambda docs: html_pdf.render_documents(app, session_copy, docs),
+                             parts_dir=job.get("parts_dir"), job_id=job.get("job_id"), progress=job.get("progress"))
+    if out:
+        return out
+    return _reportlab_class_pdf(list(data_list), term, **kw)
 
 
 def pdf_response(buf, download_name):
@@ -180,46 +194,117 @@ def pdf_response(buf, download_name):
     return send_file(buf, mimetype="application/pdf", as_attachment=not inline, download_name=download_name)
 
 
-# ---------- background PDF generation (opt-in with ?background=1; the normal download routes are unchanged) ----------
+# ---------- background PDF generation (queue in pdf_jobs.py, dedicated process in pdf_worker.py) ----------
 import pdf_jobs as _pdf_jobs
+import pdf_worker as _pdf_worker
 _pdf_runtime = {}
+PDF_RENDER_MARK = "schoolhub.pdf_render"        # WSGI environ key set only by render_pdf_job(); no HTTP header can create it
 
 
 def _pdf_job_runtime():
-    """Lazily create the job store + worker pool (one per process)."""
+    """Lazily create the job store and the in-process consumer (used only when no dedicated worker is running)."""
     if not _pdf_runtime:
-        env = os.environ
-        store = _pdf_jobs.PdfJobStore(
-            os.path.join(INSTANCE_DIR, "pdf_jobs"),
-            ttl_s=_pdf_jobs._int_env(env, "PDF_JOB_TTL_SECONDS", 24 * 3600, 60, 7 * 24 * 3600),
-            stale_s=_pdf_jobs._int_env(env, "PDF_JOB_STALE_SECONDS", 20 * 60, 60, 24 * 3600),
-            max_active_per_school=_pdf_jobs._int_env(env, "PDF_JOB_MAX_ACTIVE_PER_SCHOOL", 3, 1, 20))
+        store = _pdf_worker.make_store(INSTANCE_DIR)
         _pdf_runtime["store"] = store
-        _pdf_runtime["runner"] = _pdf_jobs.PdfJobRunner(store, workers=_pdf_jobs._int_env(env, "PDF_JOB_WORKERS", 1, 1, 4))
-    return _pdf_runtime["store"], _pdf_runtime["runner"]
+        _pdf_runtime["local"] = _pdf_jobs.LocalConsumer(store, lambda job: render_pdf_job(job))
+    return _pdf_runtime["store"], _pdf_runtime["local"]
 
 
-def enqueue_pdf_job(kind, filename, render, back_url=None):
-    """Queue ``render`` (a zero-argument function that returns the PDF) and send the browser to the status page.
+def _wake_pdf_consumer():
+    """External mode: pdf_worker.py polls the queue. If it has not checked in for a minute, render here instead of never."""
+    store, local = _pdf_job_runtime()
+    if os.environ.get("PDF_JOB_MODE") == "external":
+        try:
+            if time.time() - os.path.getmtime(_pdf_worker.heartbeat_path(store)) < 60:
+                return
+        except OSError:
+            pass
+        app.logger.warning("the dedicated PDF worker is not responding; rendering in the web process")
+    local.kick()
 
-    Call it AFTER the request's database connection is closed and everything the render needs has been loaded, so the
-    long render never holds a database transaction.  The caller's session is copied so the render sees the same
-    school/user (tenant isolation) as the request that started it."""
-    store, runner = _pdf_job_runtime()
-    snapshot = _session_for_pdf()
+
+def _pdf_session_copy():
+    return {k: v for k, v in session.items() if k not in ("_flashes", "_csrf_token")}
+
+
+def pdf_background_wanted(student_count=None):
+    """True when this download should be queued: asked for with ?background=1, or a class large enough to tie up a web worker."""
+    if PDF_RENDER_MARK in request.environ:
+        return False                             # this IS the worker rendering it
+    if request.args.get("background") == "1":
+        return True
+    minimum = _pdf_jobs._int_env(os.environ, "PDF_AUTO_BACKGROUND_MIN_STUDENTS", 15, 0, 1000)
+    return bool(student_count is not None and minimum and student_count >= minimum and request.headers.get("X-SH-Prepare") != "1")
+
+
+def enqueue_pdf_job(kind, filename, back_url=None, simple=False):
+    """Queue the current download URL and send the browser to the status page. Call only after the permission checks."""
+    store, _local = _pdf_job_runtime()
+    args = {k: v for k, v in request.args.items() if k not in ("background", "inline")}
+    path = request.path + ("?" + urlencode(sorted(args.items())) if args else "")
     try:
-        job = store.create(kind=kind, school_id=current_school_id(), user_id=session.get("user_id"), filename=filename)
+        job = store.create(kind=kind, school_id=current_school_id(), user_id=session.get("user_id"), filename=filename,
+                           path=path, session=_pdf_session_copy())
     except _pdf_jobs.TooManyJobs as exc:
         flash(f"{exc} Please wait for one to finish, then try again.", "error")
         return redirect(back_url or request.referrer or url_for("dashboard"))
+    _wake_pdf_consumer()
+    page_args = {"job_id": job["id"], **({"back": back_url} if back_url else {}), **({"simple": 1} if simple else {})}
+    return redirect(url_for("pdf_job_page", **page_args))
 
-    def in_app_context(fn):
-        with app.test_request_context("/"):
-            session.update(snapshot)
-            return fn()
 
-    runner.submit(job, render, context=in_app_context)
-    return redirect(url_for("pdf_job_page", job_id=job["id"], back=back_url) if back_url else url_for("pdf_job_page", job_id=job["id"]))
+def enqueue_email_job(class_id, term, back_url):
+    """Queue "e-mail this class's results". One waiting or running job per person, class and term."""
+    store, _local = _pdf_job_runtime()
+    try:
+        job = store.create(kind="email_results", school_id=current_school_id(), user_id=session.get("user_id"),
+                           filename=f"{term['session_name']} {term['name']}", path=url_for("email_class_results", class_id=class_id),
+                           session=_pdf_session_copy())
+    except _pdf_jobs.TooManyJobs as exc:
+        flash(f"{exc} Please wait for one to finish, then try again.", "error")
+        return redirect(back_url)
+    _wake_pdf_consumer()
+    return redirect(url_for("pdf_job_page", job_id=job["id"], back=back_url))
+
+
+def render_pdf_job(job):
+    """Produce a queued PDF by replaying the normal download request with the requester's session, so login, tenant,
+    class-access and download-permission checks all run again at render time and the output is the normal download."""
+    store, _local = _pdf_job_runtime()
+    emailing = job.get("kind") == "email_results"
+    holder = {"job_id": job["id"], "parts_dir": store.dir,
+              "sent": lambda: store.sent_list(job["id"]), "mark_sent": lambda item: store.mark_sent(job["id"], item),
+              "progress": lambda done, total: store.update(job["id"], progress={"done": done, "total": total})}
+    client = app.test_client()
+    base = "https://localhost"                   # the session cookie is Secure in production
+    with client.session_transaction(base_url=base) as s:
+        s.update(job["session"] or {})
+    if emailing:                                 # replay the button press, with the same permission checks
+        token = secrets.token_hex(32)
+        with client.session_transaction(base_url=base) as s:
+            s["_csrf_token"] = token
+        response = client.post(job["path"], base_url=base, data={"csrf_token": token}, environ_overrides={PDF_RENDER_MARK: holder})
+        summary = response.get_json(silent=True) if response.status_code == 200 else None
+        if not summary:
+            raise _pdf_jobs.JobMessage(holder.get("error") or "The results could not be sent. Your access may have changed, "
+                                                              "or the results are no longer published.")
+        if summary["failed"]:
+            raise _pdf_jobs.JobMessage(f"Sent {summary['sent']}. {summary['failed']} could not be sent. "
+                                       "Check Email Settings, then press Try again: only the unsent ones are sent.")
+        return summary
+    response = client.get(job["path"], base_url=base, environ_overrides={PDF_RENDER_MARK: holder})
+    data = response.get_data()
+    if response.status_code == 200 and response.mimetype == "application/pdf":
+        return data
+    raise RuntimeError(holder.get("error") or "The document could not be prepared. Your access may have changed, "
+                                              "or the class data is no longer available.")
+
+
+def _remember_pdf_error(sender, exception, **_extra):
+    holder = request.environ.get(PDF_RENDER_MARK)
+    if holder is not None:
+        holder["error"] = f"{type(exception).__name__}: {str(exception)[:250]}"
+
 
 from email_utils import send_email, send_platform_email
 from reports import build_csv, build_xlsx
@@ -244,6 +329,7 @@ STAFF_PHOTOS_DIR = os.path.join(INSTANCE_DIR, "staff_photos")
 SIGNATURES_DIR = os.path.join(INSTANCE_DIR, "signatures")
 STAFF_DOCUMENTS_DIR = os.path.join(INSTANCE_DIR, "staff_documents")
 PARENT_PHOTOS_DIR = os.path.join(INSTANCE_DIR, "parent_photos")
+STUDENT_DOCUMENTS_DIR = os.path.join(INSTANCE_DIR, "student_documents")
 CUSTOM_FILES_DIR = os.path.join(INSTANCE_DIR, "custom_field_files")
 STAFF_DOCUMENT_EXTENSIONS = {"pdf","doc","docx","jpg","jpeg","png"}
 
@@ -253,14 +339,15 @@ STAFF_DOCUMENT_EXTENSIONS = {"pdf","doc","docx","jpg","jpeg","png"}
 import file_storage as fs
 from file_storage import access as fs_access, http as fs_http, validation as fs_valid
 from file_storage import (NS_CUSTOM_FILES, NS_LOGOS, NS_MATERIALS, NS_PARENT_PHOTOS, NS_SIGNATURES,
-                          NS_STAFF_DOCUMENTS, NS_STAFF_PHOTOS, NS_STUDENT_PHOTOS)
+                          NS_STAFF_DOCUMENTS, NS_STAFF_PHOTOS, NS_STUDENT_PHOTOS, NS_STUDENT_DOCUMENTS)
 STORAGE = fs.init({
     NS_LOGOS: INSTANCE_DIR, NS_STUDENT_PHOTOS: STUDENT_PHOTOS_DIR, NS_STAFF_PHOTOS: STAFF_PHOTOS_DIR,
-    NS_PARENT_PHOTOS: PARENT_PHOTOS_DIR, NS_SIGNATURES: SIGNATURES_DIR, NS_STAFF_DOCUMENTS: STAFF_DOCUMENTS_DIR,
+    NS_PARENT_PHOTOS: PARENT_PHOTOS_DIR, NS_SIGNATURES: SIGNATURES_DIR, NS_STAFF_DOCUMENTS: STAFF_DOCUMENTS_DIR, NS_STUDENT_DOCUMENTS: STUDENT_DOCUMENTS_DIR,
     NS_MATERIALS: MATERIALS_DIR, NS_CUSTOM_FILES: CUSTOM_FILES_DIR,
 })
 
 app = Flask(__name__)
+got_request_exception.connect(lambda sender, exception, **_extra: _remember_pdf_error(sender, exception), app, weak=False)
 app.config["MAX_CONTENT_LENGTH"] = 20 * 1024 * 1024  # hard request ceiling; individual upload limits are enforced below
 
 
@@ -287,6 +374,10 @@ def _storage_put(namespace, filename, data, content_type=None):
 def _stored_path(namespace, filename):
     """A readable path for PDF/print code (real file locally, short-lived copy for R2) or None."""
     return fs_access.path_for(STORAGE, namespace, filename) if filename else None
+
+http_cache.init(app)
+perf_monitor.init(app)
+config_check.log_at_startup(app.logger)          # registered first, so its timer covers the other request hooks
 
 # Trust one reverse-proxy hop for the real client IP (X-Forwarded-For),
 # since PythonAnywhere — and most hosts — put the app behind a proxy.
@@ -455,6 +546,28 @@ def _gzip_response(response):
     etag, _weak = response.get_etag()
     if etag:
         response.set_etag(etag, weak=True)
+    return response
+
+
+# ---------- offline refresh: send a saved page again only if it changed ----------
+_PAGE_CLOCK = re.compile(rb'data-now="\d+"')              # the only part of an unchanged page that differs between two loads
+
+
+def page_mark(body):
+    """Fingerprint of a page without its clock stamp. static/service-worker.js (pageMark) computes the same value."""
+    return hashlib.sha256(_PAGE_CLOCK.sub(b'data-now=""', body)).hexdigest()[:32]
+
+
+@app.after_request
+def _unchanged_offline_page(response):
+    have = request.headers.get("X-SH-Have")
+    if (not have or request.headers.get("X-SH-Prepare") != "1" or request.method != "GET" or response.status_code != 200
+            or response.mimetype != "text/html" or response.is_streamed or have != page_mark(response.get_data())):
+        return response
+    response.status_code = 204
+    response.set_data(b"")
+    response.headers["X-SH-Same"] = "1"
+    response.headers["X-SH-Now"] = str(int(time.time() * 1000))
     return response
 
 
@@ -1470,7 +1583,7 @@ TEACHING_ONLY_ROLES = {"Teacher", "Subject Teacher", "Class Teacher / Form Teach
 # Every staff route that sends or prints a result sheet, broadsheet or result report. Enforced centrally in _guard_result_downloads().
 RESULT_DOWNLOAD_ENDPOINTS = frozenset({
     "broadsheet_pdf", "broadsheet_print", "result_pdf", "result_print", "cumulative_result_pdf", "cumulative_result_print",
-    "class_results_pdf", "pdf_job_page", "pdf_job_status", "pdf_job_download",
+    "class_results_pdf", "pdf_job_page", "pdf_job_status", "pdf_job_download", "pdf_job_retry", "student_profile_pdf",
     "report_broadsheet", "report_subject_performance", "report_student_history",
 })
 
@@ -1527,6 +1640,10 @@ def _guard_result_downloads():
     """Backend enforcement: a hidden button is not security, so every download/print route is checked here before its view runs."""
     if request.endpoint not in RESULT_DOWNLOAD_ENDPOINTS or "user_id" not in session:
         return None                                     # not a result download, or no staff session (login_required deals with that)
+    if request.endpoint in ("pdf_job_page", "pdf_job_status", "pdf_job_retry"):
+        job = _owned_pdf_job((request.view_args or {}).get("job_id", ""))
+        if job and job.get("kind") == "email_results":
+            return None          # progress of an e-mail task, not a download; the task repeats the e-mail route's own checks
     if result_downloads_allowed():
         return None
     app.logger.warning("result download blocked: user=%s role=%s school=%s endpoint=%s", session.get("user_id"), session.get("role"),
@@ -2727,6 +2844,11 @@ def _fail_grade(conn, school_id):
 
 
 def class_term_result_stats(conn, school_id, class_id, term_id):
+    return dict(_memo(("class_stats", school_id, class_id, term_id),
+                      lambda: _compute_class_term_stats(conn, school_id, class_id, term_id)))
+
+
+def _compute_class_term_stats(conn, school_id, class_id, term_id):
     """Per-class, per-term academic performance summary for dashboard analytics. Reuses the
     same subject-score totalling (compute_total) and the same "Overall Grade" classification
     (grade_for on the student's average, exactly as build_broadsheet_data/the result sheet
@@ -2743,7 +2865,9 @@ def class_term_result_stats(conn, school_id, class_id, term_id):
         "SELECT s.id FROM students s LEFT JOIN enrollments e ON e.student_id=s.id AND e.session_id=? "
         "WHERE COALESCE(e.class_id, s.class_id)=? AND s.is_active=1", (session_id, class_id)
     ).fetchall()
-    fail_grade = _fail_grade(conn, school_id)
+    bands = grade_bands_for(conn, school_id, class_id, term_id)
+    fail_grade = fail_grade_of(bands)
+    scores = load_scores(conn, [r["id"] for r in students], subject_ids, [term_id])
 
     assessed = passed = failed = 0
     score_sum = 0.0
@@ -2751,10 +2875,7 @@ def class_term_result_stats(conn, school_id, class_id, term_id):
         total = 0.0
         count = 0
         for subj_id in subject_ids:
-            sc = conn.execute(
-                "SELECT ca1,ca2,ca3,exam FROM scores WHERE student_id=? AND subject_id=? AND term_id=?",
-                (st["id"], subj_id, term_id)
-            ).fetchone()
+            sc = scores.get((st["id"], subj_id, term_id))
             if sc:
                 total += compute_total(sc["ca1"], sc["ca2"], sc["exam"], sc["ca3"])
                 count += 1
@@ -2763,7 +2884,7 @@ def class_term_result_stats(conn, school_id, class_id, term_id):
         assessed += 1
         average = total / count
         score_sum += average
-        grade, _ = grade_for(average, conn, school_id)
+        grade, _ = grade_from_bands(bands, average)
         if fail_grade is not None and grade == fail_grade:
             failed += 1
         else:
@@ -2984,7 +3105,7 @@ def student_term_scores(conn, school_id, student_id, class_id, term_id):
         ).fetchone()
         if sc:
             t = compute_total(sc["ca1"], sc["ca2"], sc["exam"], sc["ca3"])
-            grade, _ = grade_for(t, conn, school_id)
+            grade, _ = grade_from_bands(grade_bands_for(conn, school_id, class_id, term_id), t)
             rows.append({"subject": subj["name"], "subject_id": subj["id"], "total": t, "grade": grade})
             total += t
             count += 1
@@ -3271,8 +3392,18 @@ def staff_statistics(conn, school_id):
             "male_pct": pct(male), "female_pct": pct(female)}
 
 
+def cached_reads(view):
+    """For read-only statistics pages: each class and term is calculated once per request."""
+    @wraps(view)
+    def wrapper(*args, **kwargs):
+        with reuse_calculations({}):
+            return view(*args, **kwargs)
+    return wrapper
+
+
 @app.route("/admin/analytics")
 @login_required("admin", "sub_admin")
+@cached_reads
 def admin_analytics():
     """V105: the analytics that used to sit on the admin dashboard (result performance trend, high/low performing classes,
     attendance trend, enrolment by class, top students, plan usage) now live here, so nothing was lost when the dashboard
@@ -3553,15 +3684,15 @@ def admin_dashboard_extras(conn, school_id, term, ov):
     top, assessed = [], 0
     if term:
         rows = conn.execute(
-            "SELECT s.id, s.first_name, s.last_name, c.name AS class_name, "
+            "SELECT s.id, s.first_name, s.last_name, c.name AS class_name, c.id AS class_id, "
             "AVG(COALESCE(sc.ca1,0)+COALESCE(sc.ca2,0)+COALESCE(sc.ca3,0)+COALESCE(sc.exam,0)) AS avg_total "
             "FROM students s JOIN classes c ON c.id=s.class_id "
             "JOIN class_subjects cs ON cs.class_id=c.id "
             "JOIN scores sc ON sc.student_id=s.id AND sc.subject_id=cs.subject_id AND sc.term_id=? "
-            "WHERE c.school_id=? AND s.is_active=1 GROUP BY s.id", (term["id"], school_id)).fetchall()
+            "WHERE c.school_id=? AND s.is_active=1 GROUP BY s.id, c.id", (term["id"], school_id)).fetchall()
         for r in rows:
             avg = float(r["avg_total"] or 0)
-            g, _ = grade_for(avg, conn, school_id)
+            g, _ = grade_from_bands(grade_bands_for(conn, school_id, r["class_id"], term["id"]), avg)
             assessed += 1
             dist[g] = dist.get(g, 0) + 1
             top.append({"name": f"{r['last_name']} {r['first_name']}".strip(), "class": r["class_name"], "avg": round(avg, 1)})
@@ -3687,8 +3818,9 @@ def teacher_dashboard_extras(conn, school_id, term, class_ids, assignments, clas
     dist = {g: 0 for g in scale}
     if term and class_ids:
         ph = ",".join("?" * len(class_ids))
+        class_of = {}
         rows = conn.execute(
-            "SELECT sc.student_id, s.first_name, s.last_name, cl.name AS class_name, sub.name AS subject, sc.ca1, sc.ca2, sc.ca3, sc.exam FROM scores sc "
+            "SELECT sc.student_id, s.first_name, s.last_name, cl.name AS class_name, s.class_id AS class_id, sub.name AS subject, sc.ca1, sc.ca2, sc.ca3, sc.exam FROM scores sc "
             "JOIN students s ON s.id=sc.student_id AND s.is_active=1 JOIN classes cl ON cl.id=s.class_id "
             "JOIN class_subjects cs ON cs.class_id=s.class_id AND cs.subject_id=sc.subject_id "
             "JOIN subjects sub ON sub.id=sc.subject_id "
@@ -3696,12 +3828,14 @@ def teacher_dashboard_extras(conn, school_id, term, class_ids, assignments, clas
         for r in rows:
             tot = float(compute_total(r["ca1"], r["ca2"], r["exam"], r["ca3"]) or 0)
             e = sp.setdefault(r["subject"], {"sum": 0.0, "n": 0, "pass": 0}); e["sum"] += tot; e["n"] += 1
-            g, _ = grade_for(tot, conn, school_id)
-            if not fail or g != fail: e["pass"] += 1
+            bands = grade_bands_for(conn, school_id, r["class_id"], term["id"])
+            g, _ = grade_from_bands(bands, tot)
+            if g != fail_grade_of(bands): e["pass"] += 1
+            class_of[r["student_id"]] = r["class_id"]
             ps = per_student.setdefault(r["student_id"], [0.0, 0]); ps[0] += tot; ps[1] += 1
             _s = _stu.setdefault(r["student_id"], {"name": f"{r['last_name']} {r['first_name']}".strip(), "class": r["class_name"], "subs": {}}); _s["subs"][r["subject"]] = tot
-        for tot, n in per_student.values():
-            g, _ = grade_for(tot / n, conn, school_id); dist[g] = dist.get(g, 0) + 1
+        for student_key, (tot, n) in per_student.items():
+            g, _ = grade_from_bands(grade_bands_for(conn, school_id, class_of[student_key], term["id"]), tot / n); dist[g] = dist.get(g, 0) + 1
     subj = sorted(({"name": k, "avg": round(v["sum"] / v["n"], 1), "pass": round(v["pass"] * 100.0 / v["n"]), "n": v["n"]} for k, v in sp.items()), key=lambda d: -d["avg"])
     x["subjects"] = subj
     n_assessed = len(per_student)
@@ -3711,8 +3845,9 @@ def teacher_dashboard_extras(conn, school_id, term, class_ids, assignments, clas
     needs = []
     for sid, (tot, n) in per_student.items():
         avg_ = tot / n
-        g, _ = grade_for(avg_, conn, school_id)
-        if avg_ < 50 or (fail and g == fail):
+        bands = grade_bands_for(conn, school_id, class_of[sid], term["id"])
+        g, _ = grade_from_bands(bands, avg_)
+        if avg_ < 50 or g == fail_grade_of(bands):
             subs_ = _stu[sid]["subs"]; weakest = min(subs_.items(), key=lambda kv: kv[1]) if subs_ else (None, None)
             needs.append({"name": _stu[sid]["name"], "class": _stu[sid]["class"], "avg": round(avg_, 1), "grade": g, "weak_subject": weakest[0], "weak_score": round(weakest[1], 1) if weakest[1] is not None else None})
     needs.sort(key=lambda d: d["avg"])
@@ -3722,6 +3857,7 @@ def teacher_dashboard_extras(conn, school_id, term, class_ids, assignments, clas
 
 @app.route("/dashboard")
 @login_required()
+@cached_reads
 def dashboard():
     # One UI: staff work in the app (/app), which reads and writes the copy of the
     # school's data on the device and syncs it automatically — the same screens
@@ -3892,6 +4028,7 @@ def dashboard_filter_cfg(selected_term):
 
 @app.route("/api/dashboard/analytics")
 @login_required()
+@cached_reads
 def api_dashboard_analytics():
     """V106: JSON behind the React term / class filter on the Chart.js dashboards. Same helpers and the same scoping as the
     server-rendered dashboards (school from the session; a class outside this user's visible classes is refused), so a filter
@@ -4286,8 +4423,13 @@ def staff_profile(user_id):
     ).fetchall()
     documents = conn.execute("SELECT * FROM staff_documents WHERE user_id=? AND school_id=? AND tenant_id=? ORDER BY uploaded_at DESC", (user_id, school_id, current_tenant_id())).fetchall() if _compat_table_exists(conn, "staff_documents") else []
     conn.close()
+    profile_conn = get_db()
+    try:
+        profile = staff_profile_view(profile_conn, staff)
+    finally:
+        profile_conn.close()
     return render_template(
-        "staff_profile.html", staff=staff, is_self=is_self, can_manage=can_manage,
+        "staff_profile.html", profile=profile, staff=staff, is_self=is_self, can_manage=can_manage,
         subjects_taught=subjects_taught, classes_taught=classes_taught, form_classes=form_classes,
         recent_attendance=recent_attendance, documents=documents, position_labels=POSITION_LABELS,
     )
@@ -5439,11 +5581,13 @@ def parent_dashboard():
             pass
         summaries.append(item)
     if performance and performance.get("trend") and performance["trend"][-1].get("subjects"):
+        latest_term = performance["trend"][-1]["term"]["id"]
+        latest_bands = grade_bands_for(conn, school_id, student_class_for_term(conn, selected_child["id"], latest_term), latest_term)
         for sj in performance["trend"][-1]["subjects"]:
             tot = sj["total"]
             if tot is None:   # not scored yet: show a dash, never crash
                 subject_rows.append({"subject": sj["subject"], "total": "—", "grade": "-", "remark": "-", "cls": "badge-gray"}); continue
-            g, rm = grade_for(float(tot), conn, school_id)
+            g, rm = grade_from_bands(latest_bands, float(tot))
             subject_rows.append({"subject": sj["subject"], "total": tot, "grade": g, "remark": rm,
                                  "cls": "badge-green" if tot >= 70 else "badge-blue" if tot >= 55 else "badge-orange" if tot >= 40 else "badge-red"})
     conn.close()
@@ -5477,6 +5621,7 @@ def parent_result(student_id,term_id):
     if not child or not term or not result_class_published(conn, current_school_id(), cls_for_term, term_id):
         conn.close(); flash("That published result is not available.","error"); return redirect(url_for("parent_children_page"))
     data=build_result_data(conn,student_id,term_id); conn.close()
+    data["rs"] = screen_sheet(data.get("rs"))
     return render_template("parent_result.html",child=child,term=term,student_full_name=student_full_name,**data)
 
 @app.route("/parent/children/<int:student_id>/result/<int:term_id>/pdf")
@@ -5582,9 +5727,10 @@ def student_profile(student_id):
         "JOIN sessions s ON s.id=e.session_id JOIN classes c ON c.id=e.class_id "
         "WHERE e.student_id=? ORDER BY s.id", (student_id,)
     ).fetchall()
+    profile = student_profile_view(conn, student)
     conn.close()
     return render_template(
-        "student_profile.html", student=student, class_row=class_row,
+        "student_profile.html", student=student, class_row=class_row, profile=profile,
         student_full_name=student_full_name, enrollment_history=enrollment_history,
     )
 
@@ -7758,7 +7904,7 @@ def score_entry(class_id, subject_id):
             if ex is not None:
                 tot = compute_total(ex["ca1"], ex["ca2"], ex["exam"], ex["ca3"])
                 row.update(ca1=ex["ca1"], ca2=ex["ca2"], ca3=ex["ca3"], exam=ex["exam"], total=tot)
-                row["grade"], row["remark"] = grade_for(tot, conn, current_school_id())
+                row["grade"], row["remark"] = grade_from_bands(grade_bands_for(conn, current_school_id(), class_id, term["id"]), tot)
             view_rows.append(row)
         t = conn.execute("SELECT name FROM users WHERE id=? AND school_id=?", (cs["teacher_id"], current_school_id())).fetchone() if cs["teacher_id"] else None
         teacher_name = t["name"] if t else None
@@ -7832,7 +7978,7 @@ def api_score_row(class_id, subject_id):
         conn.close(); return jsonify({"ok": False, "needs_reason": True, "error": str(exc)}), 422
     conn.commit()
     total = compute_total(vals["ca1"], vals["ca2"], vals["exam"], vals["ca3"])
-    grade, remark = grade_for(total, conn, current_school_id())
+    grade, remark = grade_from_bands(grade_bands_for(conn, current_school_id(), class_id, term["id"]), total)
     _ver = conn.execute("SELECT updated_at FROM scores WHERE student_id=? AND subject_id=? AND term_id=?", (sid, subject_id, term["id"])).fetchone()
     conn.close()
     return jsonify({"ok": True, "student_id": sid, "total": total, "grade": grade, "remark": remark,
@@ -8103,6 +8249,102 @@ app.jinja_env.globals["domain_labels"] = DOMAIN_RATING_LABELS
 app.jinja_env.globals["domain_key"] = " · ".join(f"{k} = {v}" for k, v in DOMAIN_RATING_LABELS.items())
 
 
+# ---------- calculation reuse + batched score loading ----------
+# Result sheets, broadsheets and cumulative results read the same scores, grade bands and class data again and again. They are
+# now loaded in batches, and a multi-student operation (whole-class PDF, e-mailing a class) can wrap itself in
+# reuse_calculations() so each class is calculated once. The cache lives only inside that block and only holds reads, so
+# nothing can go stale between requests or cross from one school to another (school_id is part of every key).
+_calc_cache = contextvars.ContextVar("calc_cache", default=None)
+
+
+@contextlib.contextmanager
+def reuse_calculations(cache=None):
+    if cache is None:
+        cache = _calc_cache.get() if _calc_cache.get() is not None else {}
+    token = _calc_cache.set(cache)
+    try:
+        yield
+    finally:
+        _calc_cache.reset(token)
+
+
+def _memo(key, compute):
+    cache = _calc_cache.get()
+    if cache is None:
+        return compute()
+    if key not in cache:
+        cache[key] = compute()
+    return cache[key]
+
+
+def load_grade_bands(conn, school_id):
+    return _memo(("bands", school_id), lambda: conn.execute(
+        "SELECT grade, remark, min_score, max_score FROM grade_scale WHERE school_id=?", (school_id,)).fetchall())
+
+
+def grade_bands_for(conn, school_id, class_id, term_id):
+    """The grading scale that applies to one class and term. A PUBLISHED result keeps the scale it was published with
+    (saved in result_publication.sheet_snapshot); anything not published, or reopened, follows today's scale."""
+    def compute():
+        try:
+            row = conn.execute("SELECT status, sheet_snapshot FROM result_publication WHERE school_id=? AND class_id=? AND term_id=?",
+                               (school_id, class_id, term_id)).fetchone()
+            if row and row["status"] == "published" and row["sheet_snapshot"]:
+                frozen = json.loads(row["sheet_snapshot"]).get("grade_bands")
+                if frozen:
+                    return frozen
+        except (ValueError, AttributeError):
+            app.logger.warning("a published result's saved settings could not be read; using the current grading scale")
+        return load_grade_bands(conn, school_id)
+    return _memo(("bands_for", school_id, class_id, term_id), compute)
+
+
+def fail_grade_of(bands):
+    """The "did not pass" grade: the lowest band of the scale (see _fail_grade)."""
+    return min(bands, key=lambda b: b["min_score"])["grade"] if bands else None
+
+
+def publication_snapshot(conn, school_id):
+    """What publishing freezes: the sheet design and settings, and the grading scale."""
+    scale = conn.execute("SELECT grade, remark, min_score, max_score FROM grade_scale WHERE school_id=?", (school_id,)).fetchall()
+    return {**result_sheet_settings(conn, school_id), "grade_bands": [dict(b) for b in scale]}
+
+
+def grade_from_bands(bands, score):
+    """Same answer as db.grade_for (first band with min_score <= score <= max_score), without a query per score."""
+    for band in bands:
+        if band["min_score"] <= score <= band["max_score"]:
+            return band["grade"], band["remark"]
+    return "-", "-"
+
+
+def load_scores(conn, student_ids, subject_ids, term_ids):
+    """{(student_id, subject_id, term_id): score row} in one query per 900 students."""
+    found = {}
+    student_ids, subject_ids, term_ids = list(student_ids), list(subject_ids), list(term_ids)
+    if not (student_ids and subject_ids and term_ids):
+        return found
+    marks = lambda items: ",".join("?" * len(items))
+    for start in range(0, len(student_ids), 900):
+        chunk = student_ids[start:start + 900]
+        for r in conn.execute(
+                "SELECT student_id, subject_id, term_id, ca1, ca2, ca3, exam FROM scores "
+                f"WHERE term_id IN ({marks(term_ids)}) AND student_id IN ({marks(chunk)}) AND subject_id IN ({marks(subject_ids)})",
+                (*term_ids, *chunk, *subject_ids)).fetchall():
+            found[(r["student_id"], r["subject_id"], r["term_id"])] = r
+    return found
+
+
+def competition_positions(pairs):
+    """[(student_id, total)] -> {student_id: position}, standard competition ranking (1,2,2,4)."""
+    out, prev, rank = {}, None, 0
+    for i, (student_id, total) in enumerate(sorted(pairs, key=lambda x: -x[1]), 1):
+        if total != prev:
+            rank, prev = i, total
+        out[student_id] = rank
+    return out
+
+
 def rank_with_ties(rows, key):
     """Assigns 'position' using standard competition ranking (1,2,2,4): students tied on `key`
     share the same position, and the position after a tie skips ahead to the student's actual
@@ -8122,6 +8364,11 @@ def rank_with_ties(rows, key):
 
 
 def build_broadsheet_data(conn, class_id, term_id):
+    """(subjects, ranked rows) for one class and term. Read-only; callers must not modify the returned rows."""
+    return _memo(("broadsheet", current_school_id(), class_id, term_id), lambda: _compute_broadsheet(conn, class_id, term_id))
+
+
+def _compute_broadsheet(conn, class_id, term_id):
     school_id = current_school_id()
     subjects = conn.execute(
         "SELECT s.* FROM subjects s JOIN class_subjects cs ON cs.subject_id=s.id "
@@ -8139,19 +8386,18 @@ def build_broadsheet_data(conn, class_id, term_id):
         (session_id, class_id),
     ).fetchall()
 
+    bands = grade_bands_for(conn, school_id, class_id, term_id)
+    scores = load_scores(conn, [st["id"] for st in students], [x["id"] for x in subjects], [term_id])
     rows = []
     for st in students:
         subj_scores = {}
         total = 0
         count = 0
         for subj in subjects:
-            score = conn.execute(
-                "SELECT * FROM scores WHERE student_id=? AND subject_id=? AND term_id=?",
-                (st["id"], subj["id"], term_id),
-            ).fetchone()
+            score = scores.get((st["id"], subj["id"], term_id))
             if score:
                 t = compute_total(score["ca1"], score["ca2"], score["exam"], score["ca3"])
-                grade, remark = grade_for(t, conn, school_id)
+                grade, remark = grade_from_bands(bands, t)
                 subj_scores[subj["id"]] = {"total": t, "grade": grade, "ca1": score["ca1"], "ca2": score["ca2"], "ca3": score["ca3"], "exam": score["exam"]}
                 total += t
                 count += 1
@@ -8192,7 +8438,8 @@ def resolve_term_in_session(conn, session_id, requested_term_id=None):
 def only_activated_terms(conn, terms, keep_term_id=None):
     """V104: result sheets/broadsheets show a term only once the School Admin has activated it (or it is published / has
     recorded scores, which can only follow activation). A never-activated Second/Third Term is not displayed as an empty column."""
-    used = {r[0] for r in conn.execute("SELECT DISTINCT term_id FROM scores")}
+    ids = [t["id"] for t in terms]
+    used = {r[0] for r in conn.execute(f"SELECT DISTINCT term_id FROM scores WHERE term_id IN ({','.join('?' * len(ids))})", ids).fetchall()} if ids else set()
     out = []
     for t in terms:
         keys = t.keys()
@@ -8202,6 +8449,11 @@ def only_activated_terms(conn, terms, keep_term_id=None):
 
 
 def build_cumulative_broadsheet_data(conn, class_id, session_id, upto_term_id=None):
+    return _memo(("cumulative", current_school_id(), class_id, session_id, upto_term_id),
+                 lambda: _compute_cumulative_broadsheet(conn, class_id, session_id, upto_term_id))
+
+
+def _compute_cumulative_broadsheet(conn, class_id, session_id, upto_term_id=None):
     """Annual/Cumulative broadsheet: for each subject, averages the totals
     from every term UP TO AND INCLUDING upto_term_id (chronologically -- 1st/2nd/3rd
     Term order, via term_sort_key) that has a score recorded (a term with no score for
@@ -8236,7 +8488,12 @@ def build_cumulative_broadsheet_data(conn, class_id, session_id, upto_term_id=No
     # term here so every term column on the cumulative table gets its own "Pos." figure.
     cohort_ids = [s["id"] for s in students]
     subject_ids = [s["id"] for s in subjects]
-    term_subj_pos = {t["id"]: compute_subject_positions(conn, cohort_ids, subject_ids, t["id"]) for t in terms}
+    scores = load_scores(conn, cohort_ids, subject_ids, [t["id"] for t in terms])
+    pairs_by_term_subject = {}
+    for (student_id, subject_id, term_id), r in scores.items():
+        pairs_by_term_subject.setdefault((term_id, subject_id), []).append((student_id, compute_total(r["ca1"], r["ca2"], r["exam"], r["ca3"])))
+    term_subj_pos = {t["id"]: {sj: competition_positions(pairs_by_term_subject.get((t["id"], sj), [])) for sj in subject_ids} for t in terms}
+    bands = grade_bands_for(conn, school_id, class_id, upto_term_id or (terms[-1]["id"] if terms else None))
 
     rows = []
     for st in students:
@@ -8249,10 +8506,7 @@ def build_cumulative_broadsheet_data(conn, class_id, session_id, upto_term_id=No
             term_components = []   # V103: every term's CA1/CA2/(CA3)/Exam/Total, so the broadsheet can show them all
             present_totals = []
             for term in terms:
-                score = conn.execute(
-                    "SELECT * FROM scores WHERE student_id=? AND subject_id=? AND term_id=?",
-                    (st["id"], subj["id"], term["id"]),
-                ).fetchone()
+                score = scores.get((st["id"], subj["id"], term["id"]))
                 if score:
                     t = compute_total(score["ca1"], score["ca2"], score["exam"], score["ca3"])
                     term_values.append(t)
@@ -8264,7 +8518,7 @@ def build_cumulative_broadsheet_data(conn, class_id, session_id, upto_term_id=No
                 term_positions.append(term_subj_pos[term["id"]].get(subj["id"], {}).get(st["id"]))
             if present_totals:
                 cum_avg = round(sum(present_totals) / len(present_totals), 2)
-                grade, remark = grade_for(cum_avg, conn, school_id)
+                grade, remark = grade_from_bands(bands, cum_avg)
                 overall_total += cum_avg
                 overall_count += 1
                 cum_total = sum(present_totals)
@@ -8317,7 +8571,7 @@ def build_cumulative_result_data(conn, student_id, session_id, upto_term_id=None
     my_row = next((r for r in rows if r["student"]["id"] == student_id), None)
     school_id = current_school_id()
     average = my_row["average"] if my_row else 0
-    grade, remark = grade_for(average, conn, school_id) if my_row else ("-", "-")
+    grade, remark = grade_from_bands(grade_bands_for(conn, school_id, class_id, upto_term_id or (terms[-1]["id"] if terms else None)), average) if my_row else ("-", "-")
     show_ca3 = ca3_enabled(get_grading_config(conn))
 
     # V87: every term's CA1/CA2/[CA3]/Exam/Total, not just the running total the class-wide
@@ -8326,21 +8580,23 @@ def build_cumulative_result_data(conn, student_id, session_id, upto_term_id=None
     # student in the class, in one grid, would be unreadable and isn't what was asked for).
     subject_details = []
     by_subject = {}
+    # A student on the class list already has every term's components in my_row; anyone else (e.g. inactive) is loaded once here.
+    own = {} if my_row else load_scores(conn, [student_id], [x["id"] for x in subjects], [t["id"] for t in terms])
     for subj in subjects:
         cell = my_row["subjects"][subj["id"]] if my_row else {
             "term_values": [None] * len(terms), "term_positions": [None] * len(terms),
             "average": "-", "grade": "-", "remark": "-", "cum_total": None, "position": None,
         }
-        components = []
-        for term in terms:
-            score = conn.execute(
-                "SELECT ca1,ca2,exam,ca3 FROM scores WHERE student_id=? AND subject_id=? AND term_id=?",
-                (student_id, subj["id"], term["id"]),
-            ).fetchone()
-            components.append({
-                "ca1": score["ca1"], "ca2": score["ca2"], "ca3": score["ca3"],
-                "exam": score["exam"], "total": compute_total(score["ca1"], score["ca2"], score["exam"], score["ca3"]),
-            } if score else None)
+        if my_row:
+            components = [dict(c) if c else None for c in cell["term_components"]]
+        else:
+            components = []
+            for term in terms:
+                score = own.get((student_id, subj["id"], term["id"]))
+                components.append({
+                    "ca1": score["ca1"], "ca2": score["ca2"], "ca3": score["ca3"],
+                    "exam": score["exam"], "total": compute_total(score["ca1"], score["ca2"], score["exam"], score["ca3"]),
+                } if score else None)
         detail = {"name": subj["name"], **cell, "term_components": components}
         subject_details.append(detail)
         by_subject[subj["name"]] = detail
@@ -8429,6 +8685,11 @@ def broadsheet_pdf(class_id):
         conn.close()
         flash("No term set yet.", "error")
         return redirect(url_for("dashboard"))
+    if pdf_background_wanted():
+        class_row = conn.execute("SELECT * FROM classes WHERE id=?", (class_id,)).fetchone()
+        conn.close()
+        return enqueue_pdf_job("broadsheet", f"broadsheet_{class_row['name']}_{term['name']}.pdf".replace(" ", "_"),
+                               back_url=url_for("broadsheet", class_id=class_id, term_id=term["id"]))
     subjects, rows = build_broadsheet_data(conn, class_id, term["id"])
     class_row = conn.execute("SELECT * FROM classes WHERE id=?", (class_id,)).fetchone()
     school = get_school(conn, current_school_id())
@@ -8441,9 +8702,6 @@ def broadsheet_pdf(class_id):
         use_ca3=_ca3_on(),
     )
     fname = f"broadsheet_{class_row['name']}_{term['name']}.pdf".replace(" ", "_")
-    if request.args.get("background") == "1":
-        return enqueue_pdf_job("broadsheet", fname, lambda: build_broadsheet_pdf(class_row, term, subjects, rows, **render_args),
-                               back_url=url_for("broadsheet", class_id=class_id, term_id=term["id"]))
     try:
         buf = build_broadsheet_pdf(class_row, term, subjects, rows, **render_args)
     except broadsheet_layout.LayoutError as exc:
@@ -8454,7 +8712,7 @@ def broadsheet_pdf(class_id):
 
 # ---- status / download of background PDF jobs (job state lives in pdf_jobs.py; ownership is checked on every request)
 def _owned_pdf_job(job_id):
-    store, _runner = _pdf_job_runtime()
+    store, _local = _pdf_job_runtime()
     return store.owned_by(job_id, current_school_id(), session.get("user_id"))
 
 
@@ -8475,16 +8733,36 @@ def pdf_job_status(job_id):
     job = _owned_pdf_job(job_id)
     if not job:
         return jsonify({"ok": False, "error": "not found"}), 404
+    if job["status"] in _pdf_jobs.ACTIVE:
+        _wake_pdf_consumer()                       # picks up work a restart left behind (a live renderer holds the lock)
     response = jsonify(_pdf_jobs.public_view(job))
     response.headers["Cache-Control"] = "no-store"
     return response
+
+
+@app.route("/pdf-jobs/<job_id>/retry", methods=["POST"])
+@login_required()
+def pdf_job_retry(job_id):
+    job = _owned_pdf_job(job_id)
+    if not job:
+        return "That PDF job was not found (it may have expired).", 404
+    store, _local = _pdf_job_runtime()
+    try:
+        again = store.retry(job_id, session=_pdf_session_copy())
+    except _pdf_jobs.TooManyJobs as exc:
+        flash(f"{exc} Please wait for one to finish, then try again.", "error")
+        again = None
+    if again:
+        _wake_pdf_consumer()
+        job_id = again["id"]
+    return redirect(url_for("pdf_job_page", job_id=job_id))
 
 
 @app.route("/pdf-jobs/<job_id>/download")
 @login_required()
 def pdf_job_download(job_id):
     job = _owned_pdf_job(job_id)
-    store, _runner = _pdf_job_runtime()
+    store, _local = _pdf_job_runtime()
     path = store.pdf_path(job_id) if job else None
     if not job or job["status"] != _pdf_jobs.DONE or not path or not os.path.exists(path):
         return "That PDF is not ready or has expired.", 404
@@ -8559,12 +8837,29 @@ def email_class_results(class_id):
         "SELECT * FROM students WHERE class_id=? AND is_active=1 ORDER BY last_name", (class_id,)
     ).fetchall()
 
-    sent, skipped = 0, 0
+    job = request.environ.get(PDF_RENDER_MARK)       # set when the background worker is doing the sending
+    addressed = sum(1 for st in students if st["parent_email"])
+    minimum = _pdf_jobs._int_env(os.environ, "EMAIL_BACKGROUND_MIN", 10, 0, 1000)
+    if job is None and minimum and addressed >= minimum:        # too many to send while the browser waits
+        conn.close()
+        if not school or not school["smtp_host"] or not school["smtp_from_email"]:
+            flash("Email hasn't been set up yet. Ask your admin to configure it under Setup → Email Settings.", "error")
+            return redirect(url_for("broadsheet", class_id=class_id))
+        return enqueue_email_job(class_id, term, url_for("broadsheet", class_id=class_id))
+
+    sent, skipped, failed, done = 0, 0, 0, 0
+    already = job["sent"]() if job else set()
+    calculated = {}                                  # one class calculation shared by every e-mailed result
     for st in students:
         if not st["parent_email"]:
             skipped += 1
             continue
-        data = build_result_data(conn, st["id"], term["id"])
+        if st["id"] in already:                      # sent before a restart or a retry
+            sent += 1
+            done += 1
+            continue
+        with reuse_calculations(calculated):
+            data = build_result_data(conn, st["id"], term["id"])
         logo_path = _stored_path(NS_LOGOS, school["logo_filename"]) if school else None
         pdf_buf = build_result_pdf(data, term, school_name=school["name"] if school else None,
                                     logo_path=logo_path, student_full_name=student_full_name,
@@ -8576,11 +8871,19 @@ def email_class_results(class_id):
             attachment_bytes=pdf_buf.getvalue(),
             attachment_filename=f"result_{st['admission_no']}.pdf".replace("/", "-"),
         )
+        done += 1
         if ok:
             sent += 1
+            if job:
+                job["mark_sent"](st["id"])           # recorded at once: at most one repeat if the server dies right here
         else:
             skipped += 1
+            failed += 1
+        if job:
+            job["progress"](done, addressed)
     conn.close()
+    if job is not None:
+        return jsonify({"sent": sent, "failed": failed, "no_email": skipped - failed})
     flash(f"Emailed {sent} result(s). {skipped} skipped (no parent email on file, or sending failed).",
           "success" if sent else "error")
     return redirect(url_for("broadsheet", class_id=class_id))
@@ -8603,13 +8906,7 @@ def compute_subject_positions(conn, student_ids, subject_ids, term_id):
     for r in rows:
         per.setdefault(r["subject_id"], []).append((r["student_id"], compute_total(r["ca1"], r["ca2"], r["exam"], r["ca3"])))
     for sj, lst in per.items():
-        lst.sort(key=lambda x: -x[1])
-        pos, prev, rank = 0, None, 0
-        for i, (stu, tot) in enumerate(lst, 1):
-            if tot != prev:
-                rank = i
-                prev = tot
-            out[sj][stu] = rank
+        out[sj] = competition_positions(lst)
     return out
 
 
@@ -8638,7 +8935,38 @@ def ordinal_text(n):
 app.jinja_env.globals["ordinal_text"] = ordinal_text
 
 
-def result_sheet_settings(conn, school_id, cfg_override=None):
+def screen_sheet(rs):
+    """Result settings for an ON-SCREEN page: images as links. The silent offline download keeps them embedded, so a page
+    saved before it was ever opened still shows its logo and signatures without a connection."""
+    if not rs or request.headers.get("X-SH-Prepare") == "1":
+        return rs
+    return screen_media.externalise(rs, data_dir=INSTANCE_DIR, school_id=current_school_id(),
+                                    url_for_name=lambda name: url_for("screen_media_file", name=name))
+
+
+@app.route("/screen-media/<name>")
+def screen_media_file(name):
+    """Goes through the same account checks as the pages (deactivated accounts are refused), for this school only.
+    The name is the hash of the content, so it cannot be guessed."""
+    def send():
+        found = screen_media.read(INSTANCE_DIR, session["school_id"], name) if session.get("school_id") else None
+        if not found:
+            abort(404)
+        response = make_response(found[0])
+        response.mimetype = found[1]
+        response.headers["Cache-Control"] = "private, max-age=31536000, immutable"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        return response
+    if session.get("user_id"):
+        return login_required()(send)()
+    if session.get("student_id"):
+        return student_login_required(send)()
+    if session.get("parent_id"):
+        return parent_login_required(send)()
+    abort(404)
+
+
+def result_sheet_settings(conn, school_id, cfg_override=None, logo_url=None):
     """What a result sheet may show. (V106: `cfg_override` lets the live preview render UNSAVED values through this same function.) Built ONLY from the central Result Display Settings (one row per school), plus
     the school's own identity (name, uploaded logo, address/contact). Used identically by preview, print and PDF."""
     sc = get_school(conn, school_id)
@@ -8648,7 +8976,9 @@ def result_sheet_settings(conn, school_id, cfg_override=None):
     if cfg_override:
         cfg = {**dict(cfg), **cfg_override}
     logo, logo_path = None, None
-    if cfg["show_logo"] and sc is not None and g("logo_filename"):
+    if cfg["show_logo"] and logo_url:
+        logo = logo_url                      # on-screen preview only; print and PDF keep the self-contained image below
+    elif cfg["show_logo"] and sc is not None and g("logo_filename"):
         logo = _file_data_uri(NS_LOGOS, sc["logo_filename"])
         logo_path = _stored_path(NS_LOGOS, sc["logo_filename"]) if logo else None
     contact = " · ".join(x for x in (g("school_address") if cfg["show_address"] else None,
@@ -8744,18 +9074,24 @@ def apply_published_sheet_snapshot(conn, rs, school_id, class_id, term_id):
 
 
 def freeze_legacy_published_sheets():
-    """Run once at start-up: class results that were published BEFORE sheet snapshots existed get the school's current
-    design/settings frozen now, so they keep today's appearance from here on. Safe to run on every start (only fills NULLs)."""
-    import json as _json
+    """Run at start-up: results published before their settings or grading scale were saved get the school's CURRENT ones
+    saved now, so they stay as they are from here on. Only fills what is missing."""
     conn = get_db()
     try:
-        rows = conn.execute("SELECT DISTINCT school_id FROM result_publication WHERE status='published' AND sheet_snapshot IS NULL").fetchall()
+        rows = conn.execute("SELECT id, school_id, sheet_snapshot FROM result_publication WHERE status=? "
+                            "AND (sheet_snapshot IS NULL OR sheet_snapshot NOT LIKE ?)", ("published", '%"grade_bands"%')).fetchall()
+        current = {}
         for r in rows:
-            snap = _json.dumps(result_sheet_settings(conn, r["school_id"]))
-            conn.execute("UPDATE result_publication SET sheet_snapshot=? WHERE school_id=? AND status='published' AND sheet_snapshot IS NULL", (snap, r["school_id"]))
+            school_id = r["school_id"]
+            if school_id not in current:
+                current[school_id] = publication_snapshot(conn, school_id)
+            snap = current[school_id]
+            if r["sheet_snapshot"]:                                  # keep the frozen design, add only the scale
+                snap = {**json.loads(r["sheet_snapshot"]), "grade_bands": snap["grade_bands"]}
+            conn.execute("UPDATE result_publication SET sheet_snapshot=? WHERE id=?", (json.dumps(snap), r["id"]))
         conn.commit()
-    except Exception:
-        pass
+    except Exception as exc:                                         # never stop the app from starting
+        app.logger.warning("published results could not be frozen: %s", type(exc).__name__)
     finally:
         conn.close()
 
@@ -8800,19 +9136,22 @@ def build_result_data(conn, student_id, term_id):
     class_size = len(rows)
     school_id = current_school_id()
 
-    cohort_ids = [r["student"]["id"] for r in rows]
-    subj_pos = compute_subject_positions(conn, cohort_ids, [x["id"] for x in subjects], term_id)
+    bands = grade_bands_for(conn, school_id, historical_class_id, term_id)
+    subj_pos = {x["id"]: competition_positions([(r["student"]["id"], r["scores"][x["id"]]["total"]) for r in rows
+                                                if r["scores"][x["id"]]["total"] != "-"]) for x in subjects}
+    own = {} if my_row else load_scores(conn, [student_id], [x["id"] for x in subjects], [term_id])
     subject_details = []
     subjects_written = 0
     for subj in subjects:
-        score = conn.execute(
-            "SELECT * FROM scores WHERE student_id=? AND subject_id=? AND term_id=?",
-            (student_id, subj["id"], term_id),
-        ).fetchone()
+        if my_row:
+            cell = my_row["scores"][subj["id"]]
+            score = cell if cell["total"] != "-" else None
+        else:
+            score = own.get((student_id, subj["id"], term_id))
         if score:
             subjects_written += 1
             total = compute_total(score["ca1"], score["ca2"], score["exam"], score["ca3"])
-            grade, remark = grade_for(total, conn, school_id)
+            grade, remark = grade_from_bands(bands, total)
             subject_details.append({
                 "name": subj["name"], "ca1": score["ca1"], "ca2": score["ca2"], "ca3": score["ca3"] or 0,
                 "exam": score["exam"], "total": total, "grade": grade, "remark": remark,
@@ -8834,7 +9173,7 @@ def build_result_data(conn, student_id, term_id):
     for _sd in subject_details:
         if _sd["grade"] not in (None, "-"):
             _grade_counts[_sd["grade"]] = _grade_counts.get(_sd["grade"], 0) + 1
-    _gc = get_grading_config(conn)
+    _gc = _memo(("grading_config", school_id), lambda: get_grading_config(conn))
     try:
         _max_each = sum((_gc[k] or 0) for k in ("ca1_max", "ca2_max", "ca3_max", "exam_max")) or 100
     except (KeyError, IndexError, TypeError):
@@ -8855,7 +9194,8 @@ def build_result_data(conn, student_id, term_id):
     }
     # The Teacher Sign Date belongs to the whole class: a sheet without a date of its own shows the class's date.
     if not (info.get("teacher_signed_date") or "").strip():
-        _class_date, _class_signer = class_teacher_sign_date(conn, historical_class_id, term_id)
+        _class_date, _class_signer = _memo(("sign_date", school_id, historical_class_id, term_id),
+                                           lambda: class_teacher_sign_date(conn, historical_class_id, term_id))
         if _class_date:
             info["teacher_signed_date"] = _class_date
             if not info.get("teacher_signed_by") and _class_signer:
@@ -8863,7 +9203,7 @@ def build_result_data(conn, student_id, term_id):
     average = my_row["average"] if my_row else 0
     school = get_school(conn, school_id)
     if school and (school["auto_teacher_comment"] or school["auto_principal_comment"]):
-        _, remark = grade_for(average, conn, school_id)
+        _, remark = grade_from_bands(bands, average)
         # Generated text only fills a comment nobody has written; a saved comment is never overwritten.
         if school["auto_teacher_comment"] and not (info.get("teacher_comment") or "").strip():
             info["teacher_comment"] = generate_teacher_comment(remark, average, subjects_written)
@@ -8886,7 +9226,7 @@ def build_result_data(conn, student_id, term_id):
         "ORDER BY st.sort_order, st.name",
         (student_id, term_id),
     ).fetchall()
-    ensure_school_v61_defaults(conn, school_id)
+    _memo(("v61_defaults", school_id), lambda: ensure_school_v61_defaults(conn, school_id))
     domain_rows = conn.execute("SELECT * FROM educational_domains WHERE school_id=? AND is_active=1 ORDER BY sort_order, id", (school_id,)).fetchall()
     domain_groups = []
     for d in domain_rows:
@@ -8928,7 +9268,8 @@ def build_result_data(conn, student_id, term_id):
                                     "max": _f["options"] if _f["field_type"] == "number" else None, "value": _vals.get(_f["id"]) or ""})
         if _f["show_on_sheet"] and _vals.get(_f["id"]):
             custom_fields.append([_f["label"], _vals[_f["id"]]])
-    rs = apply_published_sheet_snapshot(conn, result_sheet_settings(conn, school_id), school_id, historical_class_id, term_id)
+    rs = apply_published_sheet_snapshot(conn, dict(_memo(("sheet_settings", school_id), lambda: result_sheet_settings(conn, school_id))),
+                                        school_id, historical_class_id, term_id)
     teacher_signature_user = _signature_user("teacher_signed_by") if rs["show_teacher_signature"] else None
     principal_signature_user = _signature_user("principal_signed_by") if rs["show_principal_signature"] else None
     teacher_name = teacher_signature_user["name"] if teacher_signature_user and rs["show_teacher_name"] else None
@@ -8936,9 +9277,10 @@ def build_result_data(conn, student_id, term_id):
 
     rs["passport_path"] = _stored_path(NS_STUDENT_PHOTOS, student["photo_filename"]) if student["photo_filename"] and rs["show_passport"] else None
     rs["passport"] = _file_data_uri(NS_STUDENT_PHOTOS, student["photo_filename"]) if student["photo_filename"] and rs["show_passport"] else None
-    rs["teacher_sig"] = _signature_data_uri(teacher_signature_user["signature_filename"]) if teacher_signature_user else None
-    rs["principal_sig"] = _signature_data_uri(principal_signature_user["signature_filename"]) if principal_signature_user else None
-    rs["grading_scale"] = conn.execute("SELECT grade,min_score,max_score,remark FROM grade_scale WHERE school_id=? ORDER BY min_score DESC", (school_id,)).fetchall()
+    _sig = lambda user: _memo(("signature", school_id, user["signature_filename"]), lambda: _signature_data_uri(user["signature_filename"]))
+    rs["teacher_sig"] = _sig(teacher_signature_user) if teacher_signature_user else None
+    rs["principal_sig"] = _sig(principal_signature_user) if principal_signature_user else None
+    rs["grading_scale"] = sorted(bands, key=lambda b: b["min_score"], reverse=True)
     promotion = info.get("promotion_status")
     term_row_for_dates = conn.execute("SELECT * FROM terms WHERE id=?", (term_id,)).fetchone()
     # "Next Term Resumes" is never this term's own date — it's whatever comes after it
@@ -8949,7 +9291,7 @@ def build_result_data(conn, student_id, term_id):
     _ntr_default = resolve_next_term_resumes(conn, term_row_for_dates) if term_row_for_dates else None   # V111: admin-set date for this term, else the following term's date
     _ntr_iso = (info.get("next_term_resumes") or "").strip() or _ntr_default
     rs["next_term_resumes"] = format_dmy(_ntr_iso) if (rs.get("show_next_term_resumes") and _ntr_iso) else None
-    _overall_grade, _overall_remark = grade_for(average, conn, school_id) if subjects_written else ("-", "-")
+    _overall_grade, _overall_remark = grade_from_bands(bands, average) if subjects_written else ("-", "-")
     # V87: the cumulative section embedded in a term result (only when the school has the
     # Cumulative / Annual Result switched on) now reuses build_cumulative_result_data()'s own
     # "cumulative" key directly -- the exact same calculation, with the full per-term
@@ -9041,6 +9383,7 @@ def result(student_id):
         if items:
             rating_groups.append({"label": d["label"], "items": items})
     conn.close()
+    data["rs"] = screen_sheet(data.get("rs"))
     return render_template(
         "result.html", term=term, all_traits=all_traits, student_full_name=student_full_name,
         all_terms=all_terms, rating_groups=rating_groups, can_teacher_comment=can_teacher_comment_flag,
@@ -9127,7 +9470,7 @@ def cumulative_result(student_id):
     conn.close()
     return render_template(
         "cumulative_result.html", academic_session=session_row, all_sessions=all_sessions,
-        student_full_name=student_full_name, selected_term=selected_term, session_terms=session_terms, rs=rs,
+        student_full_name=student_full_name, selected_term=selected_term, session_terms=session_terms, rs=screen_sheet(rs),
         print_url=url_for("cumulative_result_print", student_id=student_id, session_id=session_row["id"],
                           term_id=selected_term["id"] if selected_term else None),
         **data
@@ -9243,7 +9586,7 @@ def parent_cumulative_result(student_id):
         ).fetchall()
         return render_template(
             "parent_cumulative_result.html", academic_session=session_row, all_sessions=all_sessions, child=child,
-            student_full_name=student_full_name, selected_term=selected_term, session_terms=session_terms, rs=rs,
+            student_full_name=student_full_name, selected_term=selected_term, session_terms=session_terms, rs=screen_sheet(rs),
             **data
         )
     finally:
@@ -9688,12 +10031,27 @@ def class_results_pdf(class_id):
         conn.close()
         flash("No students found for this class/term.", "error")
         return redirect(url_for("class_results_list", class_id=class_id, term_id=term["id"]))
+    if pdf_background_wanted(len(students)):
+        conn.close()
+        return enqueue_pdf_job("class_results", f"all_results_{class_row['name']}_{term['name']}.pdf".replace(" ", "_"),
+                               back_url=url_for("class_results_list", class_id=class_id, term_id=term["id"]),
+                               simple=pdf_batches.use_simple_renderer(len(students)))
 
     school = get_school(conn, current_school_id())
     logo_path = _stored_path(NS_LOGOS, school["logo_filename"]) if school else None
 
-    data_list = [build_result_data(conn, s["id"], term["id"]) for s in students]
     conn.close()
+    calculated = {}                                  # class positions are worked out once and shared by every batch
+
+    def load_batch(student_ids):
+        batch_conn = get_db()
+        try:
+            with reuse_calculations(calculated):
+                return [build_result_data(batch_conn, student_id, term["id"]) for student_id in student_ids]
+        finally:
+            batch_conn.close()
+
+    data_list = pdf_batches.ClassSheets([s["id"] for s in students], load_batch)      # built a few students at a time
     fname = f"all_results_{class_row['name']}_{term['name']}.pdf".replace(" ", "_")
     render_args = dict(
         school_name=school["name"] if school else None,
@@ -9702,9 +10060,6 @@ def class_results_pdf(class_id):
         accent_color=school["result_accent_color"] if school and school["result_accent_color"] else "#0b2a6f",
         name_align=school["name_align"] if school else None,
     )
-    if request.args.get("background") == "1":
-        return enqueue_pdf_job("class_results", fname, lambda: build_class_results_pdf(data_list, term, **render_args),
-                               back_url=url_for("class_results_list", class_id=class_id, term_id=term["id"]))
     buf = build_class_results_pdf(data_list, term, **render_args)
     return send_file(buf, mimetype="application/pdf", as_attachment=True, download_name=fname)
 
@@ -10319,7 +10674,7 @@ def report_student_history(fmt=None):
             ).fetchone()
             if score:
                 total = compute_total(score["ca1"], score["ca2"], score["exam"], score["ca3"])
-                grade, _ = grade_for(total, conn, school_id)
+                grade, _ = grade_from_bands(grade_bands_for(conn, school_id, student_class_for_term(conn, student_id, term["id"]), term["id"]), total)
                 rows.append([term["session_name"], term["name"], class_row["name"], subj["name"],
                              score["ca1"], score["ca2"], score["exam"], total, grade])
     conn.close()
@@ -10738,6 +11093,7 @@ def student_result(term_id):
         "SELECT * FROM skill_traits WHERE school_id=? ORDER BY category, name", (session["school_id"],)
     ).fetchall()
     conn.close()
+    data["rs"] = screen_sheet(data.get("rs"))
     return render_template(
         "student_result.html", term=term, student_full_name=student_full_name, all_traits=all_traits, **data
     )
@@ -10805,7 +11161,7 @@ def student_cumulative_result():
         ).fetchall()
         return render_template(
             "student_cumulative_result.html", academic_session=session_row, all_sessions=all_sessions,
-            student_full_name=student_full_name, selected_term=selected_term, session_terms=session_terms, rs=rs,
+            student_full_name=student_full_name, selected_term=selected_term, session_terms=session_terms, rs=screen_sheet(rs),
             **data
         )
     finally:
@@ -12738,6 +13094,11 @@ def _ai_rows(conn,student_id,term_id):
 def _att(conn,student_id,term_id):
     r=conn.execute("SELECT COUNT(*) n,SUM(CASE WHEN status='present' THEN 1 ELSE 0 END) p FROM attendance_records WHERE student_id=? AND term_id=?",(student_id,term_id)).fetchone(); return (r["p"] or 0)/(r["n"] or 1)*100 if r["n"] else None
 
+def _att_by_student(conn,term_id):
+    """_att() for every student of a term in one query."""
+    rows=conn.execute("SELECT student_id,COUNT(*) n,SUM(CASE WHEN status='present' THEN 1 ELSE 0 END) p FROM attendance_records WHERE term_id=? GROUP BY student_id",(term_id,)).fetchall()
+    return {r["student_id"]:(r["p"] or 0)/r["n"]*100 for r in rows}
+
 def _prev_term(conn,term):
     return conn.execute("SELECT t.*,s.name session_name FROM terms t JOIN sessions s ON s.id=t.session_id WHERE t.session_id=? AND t.id<? ORDER BY t.id DESC LIMIT 1",(term["session_id"],term["id"])).fetchone() if term else None
 
@@ -12950,18 +13311,21 @@ def ai_comments():
 def ai_alerts():
     conn=get_db(); sid=current_school_id(); term=current_term(conn); alerts=[]
     if term:
-        q="SELECT st.id,st.first_name,st.last_name,c.name class_name,AVG(sc.ca1+sc.ca2+sc.exam) avg_score FROM students st JOIN classes c ON c.id=st.class_id LEFT JOIN scores sc ON sc.student_id=st.id AND sc.term_id=? WHERE c.school_id=? AND st.is_active=1"; params=[term["id"],sid]
+        # "+sc.term_id" keeps SQLite on the per-student scores index (otherwise it scans the whole term for every student)
+        q="SELECT st.id,st.first_name,st.last_name,c.name class_name,AVG(sc.ca1+sc.ca2+COALESCE(sc.ca3,0)+sc.exam) avg_score FROM students st JOIN classes c ON c.id=st.class_id LEFT JOIN scores sc ON sc.student_id=st.id AND +sc.term_id=? WHERE c.school_id=? AND st.is_active=1"; params=[term["id"],sid]
         if session.get("role")=="teacher" and not can_view_all_results(session.get("role"),session.get("position")):
             ids=get_accessible_class_ids(conn,session.get("role"),session.get("position"),session["user_id"]); ids=[] if ids == "all" else ids; q += (" AND c.id IN ("+",".join("?"*len(ids))+")" if ids else " AND 1=0"); params += ids
-        rows=conn.execute(q+" GROUP BY st.id",tuple(params)).fetchall(); prev=_prev_term(conn,term)
+        rows=conn.execute(q+" GROUP BY st.id, c.id",tuple(params)).fetchall(); prev=_prev_term(conn,term)
+        previous={r["student_id"]:r["avg"] for r in conn.execute("SELECT student_id,AVG(ca1+ca2+COALESCE(ca3,0)+exam) avg FROM scores WHERE term_id=? GROUP BY student_id",(prev["id"],)).fetchall()} if prev else {}
+        attendance=_att_by_student(conn,term["id"])
         for r in rows:
             if r["avg_score"] is None: continue
             reasons=[]
             if r["avg_score"]<40: reasons.append("Average below 40%")
             if prev:
-                p=conn.execute("SELECT AVG(ca1+ca2+exam) avg FROM scores WHERE student_id=? AND term_id=?",(r["id"],prev["id"])).fetchone()["avg"]
+                p=previous.get(r["id"])
                 if p is not None and r["avg_score"]-p<=-10: reasons.append(f"Down {abs(r['avg_score']-p):.1f} points")
-            att=_att(conn,r["id"],term["id"]);
+            att=attendance.get(r["id"])
             if att is not None and att<75: reasons.append(f"Attendance {att:.0f}%")
             if reasons: alerts.append({"student":r,"reasons":reasons})
     conn.close(); return render_template("ai_alerts.html",alerts=alerts,term=term)
@@ -12986,28 +13350,28 @@ def ai_result_assistant():
                 import re as _re
                 m=_re.search(r"below\s+(\d+(?:\.\d+)?)",q); threshold=float(m.group(1)) if m else 40.0
                 subject="mathematics" if "mathematics" in q or "math" in q else None
-                sql="SELECT st.first_name,st.last_name,c.name class_name,sub.name subject_name,(sc.ca1+sc.ca2+sc.exam) score FROM scores sc JOIN students st ON st.id=sc.student_id JOIN classes c ON c.id=st.class_id JOIN subjects sub ON sub.id=sc.subject_id WHERE c.school_id=? AND sc.term_id=? AND (sc.ca1+sc.ca2+sc.exam)<?"; params=[sid,term["id"],threshold]
+                sql="SELECT st.first_name,st.last_name,c.name class_name,sub.name subject_name,(sc.ca1+sc.ca2+COALESCE(sc.ca3,0)+sc.exam) score FROM scores sc JOIN students st ON st.id=sc.student_id JOIN classes c ON c.id=st.class_id JOIN subjects sub ON sub.id=sc.subject_id WHERE c.school_id=? AND sc.term_id=? AND (sc.ca1+sc.ca2+COALESCE(sc.ca3,0)+sc.exam)<?"; params=[sid,term["id"],threshold]
                 if subject: sql+=" AND lower(sub.name)=?"; params.append(subject)
                 sql+=cf+" ORDER BY score"; params+=cp; rows=conn.execute(sql,tuple(params)).fetchall()
                 answer=[f"{r['first_name']} {r['last_name']} ({r['class_name']}) — {r['subject_name']}: {r['score']:.1f}%" for r in rows] or [f"No students scored below {threshold:g}% for that query."]
             elif "poor" in q and "subject" in q:
-                sql="SELECT sub.name subject_name,AVG(sc.ca1+sc.ca2+sc.exam) avg_score FROM scores sc JOIN subjects sub ON sub.id=sc.subject_id JOIN students st ON st.id=sc.student_id JOIN classes c ON c.id=st.class_id WHERE c.school_id=? AND sc.term_id=?"; params=[sid,term["id"]]; sql+=cf+" GROUP BY sub.id ORDER BY avg_score LIMIT 10"; params+=cp; rows=conn.execute(sql,tuple(params)).fetchall(); answer=[f"{r['subject_name']} — {r['avg_score']:.1f}% average" for r in rows] or ["No subject results are available."]
+                sql="SELECT sub.name subject_name,AVG(sc.ca1+sc.ca2+COALESCE(sc.ca3,0)+sc.exam) avg_score FROM scores sc JOIN subjects sub ON sub.id=sc.subject_id JOIN students st ON st.id=sc.student_id JOIN classes c ON c.id=st.class_id WHERE c.school_id=? AND sc.term_id=?"; params=[sid,term["id"]]; sql+=cf+" GROUP BY sub.id ORDER BY avg_score LIMIT 10"; params+=cp; rows=conn.execute(sql,tuple(params)).fetchall(); answer=[f"{r['subject_name']} — {r['avg_score']:.1f}% average" for r in rows] or ["No subject results are available."]
             elif "class" in q and "improv" in q:
                 prev=_prev_term(conn,term)
                 if not prev: answer=["There is no previous term to compare."]
                 else:
-                    sql="SELECT c.name class_name,AVG(sc.ca1+sc.ca2+sc.exam) current_avg FROM scores sc JOIN students st ON st.id=sc.student_id JOIN classes c ON c.id=st.class_id WHERE c.school_id=? AND sc.term_id=?"; params=[sid,term["id"]]; sql+=cf+" GROUP BY c.id"; params+=cp; current=conn.execute(sql,tuple(params)).fetchall(); answer=[]
+                    sql="SELECT c.name class_name,AVG(sc.ca1+sc.ca2+COALESCE(sc.ca3,0)+sc.exam) current_avg FROM scores sc JOIN students st ON st.id=sc.student_id JOIN classes c ON c.id=st.class_id WHERE c.school_id=? AND sc.term_id=?"; params=[sid,term["id"]]; sql+=cf+" GROUP BY c.id"; params+=cp; current=conn.execute(sql,tuple(params)).fetchall(); answer=[]
                     for r in current:
-                        pr=conn.execute("SELECT AVG(sc.ca1+sc.ca2+sc.exam) avg FROM scores sc JOIN students st ON st.id=sc.student_id WHERE st.class_id=(SELECT id FROM classes WHERE school_id=? AND name=? LIMIT 1) AND sc.term_id=?",(sid,r["class_name"],prev["id"])).fetchone()["avg"]
+                        pr=conn.execute("SELECT AVG(sc.ca1+sc.ca2+COALESCE(sc.ca3,0)+sc.exam) avg FROM scores sc JOIN students st ON st.id=sc.student_id WHERE st.class_id=(SELECT id FROM classes WHERE school_id=? AND name=? LIMIT 1) AND sc.term_id=?",(sid,r["class_name"],prev["id"])).fetchone()["avg"]
                         if pr is not None: answer.append(f"{r['class_name']} — {r['current_avg']-pr:+.1f} points ({r['current_avg']:.1f}% vs {pr:.1f}%).")
                     answer=answer or ["No comparable class data is available."]
             elif "declin" in q or "drop" in q:
                 prev=_prev_term(conn,term)
                 if not prev: answer=["There is no previous term to compare."]
                 else:
-                    sql="SELECT st.id,st.first_name,st.last_name,c.name class_name,AVG(sc.ca1+sc.ca2+sc.exam) current_avg FROM scores sc JOIN students st ON st.id=sc.student_id JOIN classes c ON c.id=st.class_id WHERE c.school_id=? AND sc.term_id=?"; params=[sid,term["id"]]; sql+=cf+" GROUP BY st.id"; params+=cp; rows=conn.execute(sql,tuple(params)).fetchall(); answer=[]
+                    sql="SELECT st.id,st.first_name,st.last_name,c.name class_name,AVG(sc.ca1+sc.ca2+COALESCE(sc.ca3,0)+sc.exam) current_avg FROM scores sc JOIN students st ON st.id=sc.student_id JOIN classes c ON c.id=st.class_id WHERE c.school_id=? AND sc.term_id=?"; params=[sid,term["id"]]; sql+=cf+" GROUP BY st.id, c.id"; params+=cp; rows=conn.execute(sql,tuple(params)).fetchall(); answer=[]
                     for r in rows:
-                        pr=conn.execute("SELECT AVG(ca1+ca2+exam) avg FROM scores WHERE student_id=? AND term_id=?",(r["id"],prev["id"])).fetchone()["avg"]
+                        pr=conn.execute("SELECT AVG(ca1+ca2+COALESCE(ca3,0)+exam) avg FROM scores WHERE student_id=? AND term_id=?",(r["id"],prev["id"])).fetchone()["avg"]
                         if pr is not None and r["current_avg"]-pr<=-10: answer.append(f"{r['first_name']} {r['last_name']} ({r['class_name']}) — down {pr-r['current_avg']:.1f} points.")
                     answer=answer or ["No students met the current decline threshold of 10 points."]
             else:
@@ -13149,7 +13513,7 @@ _v61_helpers = dict(
     build_result_data=build_result_data, student_in_school=student_in_school, resolve_term=resolve_term,
     student_class_for_term=student_class_for_term, require_class_result_access=require_class_result_access,
     parent_child=parent_child, parent_login_required=parent_login_required, current_term=current_term,
-    result_class_published=result_class_published,
+    result_class_published=result_class_published, grade_bands_for=grade_bands_for, fail_grade_of=fail_grade_of,
     staff_statistics=staff_statistics, enrolment_by_class=enrolment_by_class, enrolment_chart_payload=enrolment_chart_payload, sort_classes=sort_classes,
 )
 register_v61_routes(app, _v61_helpers)
@@ -13177,7 +13541,7 @@ register_v63(app, dict(
     student_full_name=student_full_name, _actor_role_label=_actor_role_label, ROLE_CATALOG=ROLE_CATALOG, canonical_rbac_role=canonical_rbac_role,
     active_role_assignments=active_role_assignments, security_event=security_event, get_grading_config=get_grading_config,
     score_range_errors=score_range_errors, compute_total=compute_total, grade_for=grade_for, all_terms_for_school=all_terms_for_school,
-    result_sheet_settings=result_sheet_settings, AUTO_ADVANCE=AUTO_ADVANCE, assignable_roles=assignable_roles, plan_limit_check=plan_limit_check, upsert_enrollment=upsert_enrollment,
+    result_sheet_settings=publication_snapshot, AUTO_ADVANCE=AUTO_ADVANCE, assignable_roles=assignable_roles, plan_limit_check=plan_limit_check, upsert_enrollment=upsert_enrollment,
     staff_statistics=staff_statistics, user_roles_and_position=user_roles_and_position, TEACHING_ONLY_ROLES=TEACHING_ONLY_ROLES,
     FULL_ACCESS_POSITIONS=FULL_ACCESS_POSITIONS, DOWNLOAD_LEADERSHIP_ROLES=DOWNLOAD_LEADERSHIP_ROLES,
     DOWNLOAD_LEADERSHIP_POSITIONS=DOWNLOAD_LEADERSHIP_POSITIONS,
@@ -13204,6 +13568,17 @@ register_profile_routes(app, dict(
     active_role_assignments=active_role_assignments, security_event=security_event, POSITION_LABELS=POSITION_LABELS,
 ))
 
+
+# Student and staff profiles: separate data and permissions, one shared React foundation (profile_pages.py).
+from profile_pages import register_profile_pages
+student_profile_view, staff_profile_view = register_profile_pages(app, dict(
+    get_db=get_db, login_required=login_required, current_tenant_id=current_tenant_id, student_in_school=student_in_school,
+    student_full_name=student_full_name, form_teacher_class_ids=form_teacher_class_ids, active_role_assignments=active_role_assignments,
+    require_class_result_access=require_class_result_access, current_term=current_term, student_class_for_term=student_class_for_term,
+    build_result_data=build_result_data, reuse_calculations=reuse_calculations, result_downloads_allowed=result_downloads_allowed,
+    csrf_token=get_csrf_token, format_dmy=format_dmy, POSITION_LABELS=POSITION_LABELS, storage_put=_storage_put, storage_delete=_storage_delete,
+    stored_path=_stored_path, fs_http=fs_http, STORAGE=STORAGE, NS_LOGOS=NS_LOGOS, NS_STUDENT_PHOTOS=NS_STUDENT_PHOTOS, NS_STAFF_PHOTOS=NS_STAFF_PHOTOS,
+))
 
 # V104: temporary dashboard announcement banners
 from announcements import register_announcements
