@@ -4,10 +4,10 @@
 {# The pages were decided by broadsheet_layout.plan(); this file only draws them, in millimetres. #}
 <style>
 @page{size:A3 landscape;margin:8mm}
-*{box-sizing:border-box}body{margin:0;background:#e9ecef;font-family:Helvetica,Arial,'Liberation Sans',sans-serif;color:#000}
+*{box-sizing:border-box}body{margin:0;background:#e9ecef;font-family:Helvetica,Arial,'Liberation Sans',sans-serif;color:#000;overflow-x:hidden}
 .bs-toolbar{position:sticky;top:0;z-index:2;display:flex;flex-wrap:wrap;gap:8px;justify-content:center;align-items:center;padding:8px;background:#222;color:#fff;font:13px Arial}
 .bs-toolbar button,.bs-toolbar a{padding:8px 16px;border-radius:6px;border:0;background:#fff;color:#111;font:600 14px Arial;text-decoration:none;cursor:pointer}
-.bs-sheet{width:420mm;margin:10px auto;background:#fff;padding:8mm;box-shadow:0 1px 6px rgba(0,0,0,.2)}
+.bs-sheet{width:420mm;max-width:none;margin:10px auto;background:#fff;padding:8mm;box-shadow:0 1px 6px rgba(0,0,0,.2);transform-origin:top center}
 .bs-page{position:relative;width:404mm;height:280mm;overflow:hidden}
 .bs-head{position:relative;height:{{ layout.header_h }}mm;text-align:center}
 {% if rs.logo %}.bs-logo{position:absolute;left:0;top:0;width:{{ 22 * layout.scale }}mm;height:{{ 22 * layout.scale }}mm;background:url("{{ rs.logo }}") center/contain no-repeat}{% endif %}
@@ -43,9 +43,24 @@ th,.bs-logo{-webkit-print-color-adjust:exact;print-color-adjust:exact}
 var RS_FONT_SCALE = {{ layout.scale }};   /* the school's font size: already applied by the page planner to text and columns */
 (function(){
   /* On screen only, each A3 page is zoomed to the window so it can be read on a phone; paper and PDF are never scaled. */
-  function fit(){var w=Math.max(1,document.documentElement.clientWidth-8);document.querySelectorAll('.bs-sheet').forEach(function(s){s.style.zoom='';var base=s.offsetWidth;var z=Math.min(1,w/base);if(z<1)s.style.zoom=String(z)})}
-  function unfit(){document.querySelectorAll('.bs-sheet').forEach(function(s){s.style.zoom=''})}
-  window.addEventListener('load',fit);window.addEventListener('resize',fit);window.addEventListener('beforeprint',unfit);window.addEventListener('afterprint',fit);
+  function fit(){
+    var available=Math.max(1,(document.documentElement.clientWidth||window.innerWidth)-16);
+    document.querySelectorAll('.bs-sheet').forEach(function(sheet){
+      sheet.style.zoom='';
+      var naturalWidth=sheet.getBoundingClientRect().width;
+      var scale=Math.min(1,available/naturalWidth);
+      sheet.style.zoom=String(scale);
+    });
+  }
+  function unfit(){document.querySelectorAll('.bs-sheet').forEach(function(sheet){sheet.style.zoom=''});}
+  var fitQueued=false;
+  function scheduleFit(){if(fitQueued)return;fitQueued=true;requestAnimationFrame(function(){fitQueued=false;fit();});}
+  window.addEventListener('load',scheduleFit);
+  window.addEventListener('resize',scheduleFit);
+  window.addEventListener('orientationchange',scheduleFit);
+  if(window.visualViewport){window.visualViewport.addEventListener('resize',scheduleFit);}
+  window.addEventListener('beforeprint',unfit);
+  window.addEventListener('afterprint',scheduleFit);
   function doPrint(){unfit();window.print();}
   var b=document.getElementById('bsPrint');if(b)b.addEventListener('click',doPrint);
   {% if autoprint %}window.addEventListener('load',function(){setTimeout(doPrint,350);});{% endif %}
