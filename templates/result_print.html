@@ -1,16 +1,18 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{{ page_title if sheets else (student_full_name(student) ~ " — " ~ term.name ~ " Result") }}</title>
+<title>{{ page_title if total_sheets or sheets else (student_full_name(student) ~ " — " ~ term.name ~ " Result") }}</title>
 <link rel="stylesheet" href="{{ url_for('static', filename='css/result-sheet.css') }}">
 <style>body{margin:0;background:#e9ecef}.rs-toolbar{position:sticky;top:0;display:flex;flex-wrap:wrap;gap:8px;justify-content:center;align-items:center;padding:8px;background:#222}.rs-toolbar button,.rs-toolbar a{padding:8px 16px;border-radius:6px;border:0;background:#fff;color:#111;font:600 14px Arial;text-decoration:none;cursor:pointer}.rs-font-ctl{display:flex;align-items:center;gap:0;background:#fff;border-radius:6px;overflow:hidden}.rs-font-ctl button{padding:8px 14px;border-radius:0}.rs-font-ctl button:disabled{opacity:.4;cursor:default}.rs-font-ctl span{padding:0 10px;font:600 13px Arial;color:#444;min-width:38px;text-align:center}.rs-font-ctl .rs-font-reset{font-size:12px;padding:8px 10px;border-left:1px solid #ddd}.rs-wrap{padding:12px 0}.rs-wrap .rs-sheet{box-shadow:0 2px 10px rgba(0,0,0,.25)}@media print{body{background:#fff}.rs-toolbar{display:none}.rs-wrap{padding:0}.rs-overflow-warning{display:none!important}}
 .rs-overflow-warning{display:none;sticky:0;background:#fff3cd;color:#664d03;border-bottom:1px solid #ffe69c;padding:10px 16px;font:600 13px/1.4 Arial;text-align:center}.rs-overflow-warning.is-shown{display:block}
 </style>
 <!-- V85: orientation, incl. 'auto' (decided below); V91: paper size, see rsPageSize script. -->
 <style id="rsPageSize">@page{size:{{ (rs.page_h_mm if (rs.page_orientation == 'landscape' and not (cumulative and cumulative.terms)) else rs.page_w_mm) }}mm {{ (rs.page_w_mm if (rs.page_orientation == 'landscape' and not (cumulative and cumulative.terms)) else rs.page_h_mm) }}mm;margin:0}</style>
-{% if sheets %}<style>@media print{.rs-page{break-after:page;page-break-after:always}.rs-page:last-child{break-after:auto;page-break-after:auto}}.rs-page+.rs-page{margin-top:12px}@media print{.rs-page+.rs-page{margin-top:0}}
+{% if total_sheets %}<style>.rs-loading-print{display:none}@media print{body.rs-loading .rs-wrap{display:none}body.rs-loading .rs-loading-print{display:block;font:16px Arial;padding:20mm}}</style>{% endif %}
+{% if sheets or total_sheets %}<style>@media print{.rs-page{break-after:page;page-break-after:always}.rs-page:last-child{break-after:auto;page-break-after:auto}}.rs-page+.rs-page{margin-top:12px}@media print{.rs-page+.rs-page{margin-top:0}}
 @page rsP{size:{{ rs.page_w_mm }}mm {{ rs.page_h_mm }}mm;margin:0}@page rsL{size:{{ rs.page_h_mm }}mm {{ rs.page_w_mm }}mm;margin:0}</style>{% endif %}
 </head>
-<body class="rs-print-page">
+<body class="rs-print-page{% if total_sheets %} rs-loading{% endif %}">
+{% if total_sheets %}<div class="rs-loading-print">The result sheets are still loading. Close this, wait until the page says they are ready, then print again.</div>{% endif %}
 <div class="rs-overflow-warning no-print" id="rsOverflowWarning">This result doesn't fit legibly on one page at the school's chosen font size, so it will print onto a second page instead of being shrunk further. To get it back onto one page: shorten a comment, turn off an optional section in Result Display Settings, or reduce the font size below.</div>
 <div class="rs-toolbar no-print">
 <span class="rs-font-ctl" role="group" aria-label="Font size">
@@ -22,7 +24,8 @@
 <button type="button" id="rsPrint">Print</button>{% if request.args.get('save') %}<button type="button" id="rsSave">Download PDF</button>{% else %}<a href="{{ pdf_url }}" id="rsDownload">Download PDF</a>{% endif %}<a href="{{ back_url }}">Close</a></div>
 {% if request.args.get('save') %}<div class="no-print" style="padding:8px 16px;text-align:center;background:#fff3cd;color:#664d03;font:600 13px Arial">To download: in the print window, choose &ldquo;Save as PDF&rdquo; as the printer.</div>{% endif %}
 {% if sheets %}<div class="no-print" id="rsStatus" role="status" style="padding:8px 16px;text-align:center;background:#e8f1ff;color:#0b2a6f;font:600 13px Arial">Preparing {{ sheets|length }} result sheets…</div>{% endif %}
-<div class="rs-wrap">{% if sheets %}{% for sheet in sheets %}<div class="rs-page">{{ sheet|safe }}</div>{% endfor %}{% else %}{% include "_result_sheet.html" %}{% endif %}</div>
+{% if total_sheets %}<div class="no-print" id="rsStatus" role="status" aria-live="polite" style="padding:8px 16px;text-align:center;background:#e8f1ff;color:#0b2a6f;font:600 13px Arial">Loading result sheets…</div>{% endif %}
+<div class="rs-wrap">{% if total_sheets %}{% elif sheets %}{% for sheet in sheets %}<div class="rs-page">{{ sheet|safe }}</div>{% endfor %}{% else %}{% include "_result_sheet.html" %}{% endif %}</div>
 <script>
 /* Page & print settings, from the school's Result Display Settings:
    - RS_ORIENTATION: 'portrait', 'landscape', or 'auto' (decide per result -- see decideOrientation below).
@@ -172,7 +175,35 @@ if(prEl)prEl.addEventListener('click',doPrint);
 var svEl=document.getElementById('rsSave');if(svEl)svEl.addEventListener('click',doPrint);
 window.addEventListener('load',function(){fit();updateControls();});
 window.addEventListener('beforeprint',fit);window.addEventListener('resize',fit);
-{% if autoprint %}window.addEventListener('load',function(){setTimeout(doPrint,50);});{% endif %}
+{% if total_sheets %}
+// Whole class: fetch the sheets a few at a time. Pictures become blob URLs (logo and signatures stored once), which
+// keeps the browser's memory low. Nothing can be printed until every sheet is here.
+var TOTAL={{ total_sheets }},SHEETS_URL={{ sheets_url|tojson }},AUTO={{ autoprint|tojson }},loaded=0,shared={};
+var wrap=document.querySelector('.rs-wrap'),status=document.getElementById('rsStatus');
+var buttons=[prEl,svEl].filter(Boolean);buttons.forEach(function(b){b.disabled=true;});
+function blobUrl(src){var bin=atob(src.slice(src.indexOf(',')+1)),a=new Uint8Array(bin.length),i=0;for(;i<bin.length;i++)a[i]=bin.charCodeAt(i);
+  return URL.createObjectURL(new Blob([a],{type:src.slice(5,src.indexOf(';'))}));}
+function slim(root){[].forEach.call(root.querySelectorAll('img[src^="data:"]'),function(img){var src=img.getAttribute('src');
+  if(img.closest('.rs-passport')){img.src=blobUrl(src);}else{img.src=shared[src]||(shared[src]=blobUrl(src));}});}
+function failed(why){status.textContent=why+' ';var b=document.createElement('button');b.type='button';b.textContent='Try again';
+  b.onclick=function(){loadNext();};status.appendChild(b);}
+function loadNext(){
+  status.textContent='Loading result sheets: '+loaded+' of '+TOTAL+'…';
+  fetch(SHEETS_URL+'&offset='+loaded,{credentials:'same-origin'}).then(function(r){
+    var count=+r.headers.get('X-Count'),total=+r.headers.get('X-Total');
+    if(!r.ok||r.redirected||!count)throw new Error('server');
+    if(total!==TOTAL)throw new Error('changed');
+    return r.text().then(function(html){var box=document.createElement('template');box.innerHTML=html;slim(box.content);
+      if(box.content.querySelectorAll('.rs-page').length!==count)throw new Error('server');
+      wrap.appendChild(box.content);loaded+=count;
+      if(loaded<TOTAL){loadNext();return;}
+      return imagesReady().then(function(){fit();document.body.classList.remove('rs-loading');
+        buttons.forEach(function(b){b.disabled=false;});status.textContent=TOTAL+' result sheets ready.';
+        if(AUTO)doPrint();});});
+  }).catch(function(e){failed(e.message==='changed'?'The class list changed while loading. Reload this page.':'Could not load all sheets. Check your connection.');});
+}
+loadNext();
+{% elif autoprint %}window.addEventListener('load',function(){setTimeout(doPrint,50);});{% endif %}
 })();
 </script>
 </body></html>
