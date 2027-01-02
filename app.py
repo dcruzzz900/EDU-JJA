@@ -1,4 +1,4 @@
-from flask import (has_request_context,
+from flask import (has_request_context, Response,
     Flask, render_template, request, redirect, url_for, session, flash,
     send_file, send_from_directory, g, jsonify, make_response, got_request_exception, abort,
 )
@@ -12,6 +12,8 @@ import csv_import as csvi
 import serial_numbers
 import perf_monitor
 import pdf_batches
+import docengine
+import pathlib
 import http_cache
 import config_check
 import screen_media
@@ -182,18 +184,53 @@ def build_broadsheet_pdf(class_row, term, subjects, rows, **kw):
     return broadsheet_layout.draw_pdf(data, layout, rs.get("logo_path"))
 
 
+def choose_class_renderer():
+    """"browser" (the same pages as the single print view) only when this host has memory to spare for Chromium;
+    otherwise "drawn" (ReportLab, all six designs).  PDF_CLASS_ENGINE=simple|browser forces one."""
+    engine = (os.environ.get("PDF_CLASS_ENGINE") or "auto").strip().lower()
+    if engine == "simple":
+        return "drawn"
+    if engine != "browser":
+        try:
+            needed = int(os.environ.get("DOC_BROWSER_MIN_MB") or 900) * docengine.MB
+        except ValueError:
+            needed = 900 * docengine.MB
+        if docengine.memory()[1] < needed:
+            return "drawn"
+    return "browser" if html_pdf.engine_available() else "drawn"
+
+
+def _document_version(*extra):
+    """Changes when the sheet design, its code or the print settings change, so an old file is never served."""
+    digest = hashlib.sha256(repr(extra).encode())
+    for name in ("pdf_sheet.py", "pdf_utils.py", "templates/_result_sheet.html", "templates/result_print.html",
+                 "static/css/result-sheet.css"):
+        with contextlib.suppress(OSError):
+            with open(os.path.join(app.root_path, name), "rb") as fh:
+                digest.update(fh.read())
+    return digest.hexdigest()
+
+
 def build_class_results_pdf(data_list, term, **kw):
-    if pdf_batches.use_simple_renderer(len(data_list)):          # large class on a small instance: no browser needed
-        return _reportlab_class_pdf(list(data_list), term, **kw)
+    """-> path of one complete class PDF, built a few students at a time by the shared document engine."""
     job = request.environ.get(PDF_RENDER_MARK) or {}             # set when the background worker is rendering
-    session_copy = _session_for_pdf()
-    out = pdf_batches.render(data_list, html_for=lambda batch: [render_template("result_print.html", page_title=term["name"], pdf_url="", back_url="",
-                                                                     autoprint=False, **_class_sheets_context(batch, term))],
-                             render_documents=lambda docs: html_pdf.render_documents(app, session_copy, docs),
-                             parts_dir=job.get("parts_dir"), job_id=job.get("job_id"), progress=job.get("progress"))
-    if out:
-        return out
-    return _reportlab_class_pdf(list(data_list), term, **kw)
+    renderer = choose_class_renderer()
+    session_copy = _session_for_pdf() if renderer == "browser" else None
+
+    def render(batch):
+        if renderer == "browser":
+            html = render_template("result_print.html", page_title=term["name"], pdf_url="", back_url="",
+                                   autoprint=False, **_class_sheets_context(batch, term))
+            pdfs = html_pdf.render_documents(app, session_copy, [html])
+            if pdfs:
+                return pdf_batches.join(pdfs)
+        return _reportlab_class_pdf(list(batch), term, **kw).getvalue()
+
+    settings = (renderer, dict(term), {k: v for k, v in kw.items() if not callable(v)})
+    return docengine.generate(
+        data_list.ids, load=data_list.load, render=render, version=_document_version(*settings),
+        scope=f"{current_school_id()}-{term['id']}", work_dir=os.path.join(INSTANCE_DIR, "doc_cache"),
+        progress=job.get("progress"), cancelled=job.get("cancelled"), wait_s=900 if job else 45)
 
 
 def pdf_response(buf, download_name):
@@ -289,7 +326,8 @@ def render_pdf_job(job):
     emailing = job.get("kind") == "email_results"
     holder = {"job_id": job["id"], "parts_dir": store.dir,
               "sent": lambda: store.sent_list(job["id"]), "mark_sent": lambda item: store.mark_sent(job["id"], item),
-              "progress": lambda done, total: store.update(job["id"], progress={"done": done, "total": total})}
+              "progress": lambda done, total: store.update(job["id"], progress={"done": done, "total": total}),
+              "cancelled": lambda: store.is_cancelled(job["id"])}
     client = app.test_client()
     base = "https://localhost"                   # the session cookie is Secure in production
     with client.session_transaction(base_url=base) as s:
@@ -308,6 +346,8 @@ def render_pdf_job(job):
                                        "Check Email Settings, then press Try again: only the unsent ones are sent.")
         return summary
     response = client.get(job["path"], base_url=base, environ_overrides={PDF_RENDER_MARK: holder})
+    if response.status_code == 200 and holder.get("file"):
+        return pathlib.Path(holder["file"])
     data = response.get_data()
     if response.status_code == 200 and response.mimetype == "application/pdf":
         return data
@@ -1639,7 +1679,7 @@ TEACHING_ONLY_ROLES = {"Teacher", "Subject Teacher", "Class Teacher / Form Teach
 # Every staff route that sends or prints a result sheet, broadsheet or result report. Enforced centrally in _guard_result_downloads().
 RESULT_DOWNLOAD_ENDPOINTS = frozenset({
     "broadsheet_pdf", "broadsheet_print", "result_pdf", "result_print", "cumulative_result_pdf", "cumulative_result_print",
-    "class_results_pdf", "class_results_print", "pdf_job_page", "pdf_job_status", "pdf_job_download", "pdf_job_retry", "student_profile_pdf",
+    "class_results_pdf", "class_results_print", "pdf_job_page", "pdf_job_status", "pdf_job_download", "pdf_job_retry", "pdf_job_cancel", "student_profile_pdf",
     "report_broadsheet", "report_subject_performance", "report_student_history",
 })
 
@@ -8794,7 +8834,18 @@ def pdf_job_page(job_id):
         return "That PDF job was not found (it may have expired).", 404
     back = request.args.get("back", "")
     back = back if back.startswith("/") and not back.startswith("//") else None      # same-site paths only
-    return render_template("pdf_job.html", job=_pdf_jobs.public_view(job), back_url=back)
+    return render_template("pdf_job.html", job=_pdf_jobs.public_view(job), back_url=back,
+                           want_print="inline=1" in (job.get("path") or ""))
+
+
+@app.route("/pdf-jobs/<job_id>/cancel", methods=["POST"])
+@login_required()
+def pdf_job_cancel(job_id):
+    if not _owned_pdf_job(job_id):
+        return "That PDF job was not found (it may have expired).", 404
+    store, _local = _pdf_job_runtime()
+    store.cancel(job_id)
+    return redirect(url_for("pdf_job_page", job_id=job_id))
 
 
 @app.route("/pdf-jobs/<job_id>/status")
@@ -8836,7 +8887,7 @@ def pdf_job_download(job_id):
     path = store.pdf_path(job_id) if job else None
     if not job or job["status"] != _pdf_jobs.DONE or not path or not os.path.exists(path):
         return "That PDF is not ready or has expired.", 404
-    return send_file(path, mimetype="application/pdf", as_attachment=True, download_name=job["filename"])
+    return send_file(path, mimetype="application/pdf", as_attachment=request.args.get("inline") != "1", download_name=job["filename"])
 
 
 @app.route("/cumulative/<int:class_id>")
@@ -10095,7 +10146,7 @@ def class_results_pdf(class_id):
     students = conn.execute(
         "SELECT s.* FROM students s "
         "LEFT JOIN enrollments e ON e.student_id = s.id AND e.session_id = ? "
-        "WHERE COALESCE(e.class_id, s.class_id) = ? AND s.is_active=1 ORDER BY s.last_name",
+        "WHERE COALESCE(e.class_id, s.class_id) = ? AND s.is_active=1 ORDER BY s.last_name, s.first_name, s.id",
         (term["session_id"], class_id),
     ).fetchall()
     class_row = conn.execute("SELECT * FROM classes WHERE id=?", (class_id,)).fetchone()
@@ -10103,17 +10154,11 @@ def class_results_pdf(class_id):
         conn.close()
         flash("No students found for this class/term.", "error")
         return redirect(url_for("class_results_list", class_id=class_id, term_id=term["id"]))
-    # Download must look like Print: when the server would have to draw the sheets itself (no browser, or a big class on a
-    # small instance), open the print page so the user's own browser saves the PDF.
-    if os.environ.get("PDF_DOWNLOAD_FALLBACK") != "drawn" and (
-            pdf_batches.use_simple_renderer(len(students)) or not html_pdf.engine_available()):
-        conn.close()
-        return redirect(url_for("class_results_print", class_id=class_id, term_id=term["id"], auto=1, save=1))
     if pdf_background_wanted(len(students)):
         conn.close()
         return enqueue_pdf_job("class_results", f"all_results_{class_row['name']}_{term['name']}.pdf".replace(" ", "_"),
                                back_url=url_for("class_results_list", class_id=class_id, term_id=term["id"]),
-                               simple=pdf_batches.use_simple_renderer(len(students)))
+                               simple=choose_class_renderer() == "drawn")
 
     school = get_school(conn, current_school_id())
     logo_path = _stored_path(NS_LOGOS, school["logo_filename"]) if school else None
@@ -10138,43 +10183,26 @@ def class_results_pdf(class_id):
         accent_color=school["result_accent_color"] if school and school["result_accent_color"] else "#0b2a6f",
         name_align=school["name_align"] if school else None,
     )
-    buf = build_class_results_pdf(data_list, term, **render_args)
-    return send_file(buf, mimetype="application/pdf", as_attachment=True, download_name=fname)
+    job = request.environ.get(PDF_RENDER_MARK)
+    try:
+        result = build_class_results_pdf(data_list, term, **render_args)
+    except (docengine.LowResources, docengine.Cancelled) as exc:
+        if job is not None:
+            job["error"] = str(exc)
+            return str(exc), 503
+        flash(str(exc), "error")
+        return redirect(url_for("class_results_list", class_id=class_id, term_id=term["id"]))
+    if job is not None and isinstance(result, str):
+        job["file"] = result                                  # the job runner copies it; nothing is read into memory
+        return Response(b"", mimetype="application/pdf")
+    return send_file(result, mimetype="application/pdf", as_attachment=request.args.get("inline") != "1", download_name=fname)
 
 
 @app.route("/class/<int:class_id>/results_print")
 @login_required()
 def class_results_print(class_id):
-    """Every student's result on one page, using the same sheet, CSS and fit script as the single print view."""
-    conn = get_db()
-    denied = require_class_result_access(conn, class_id)
-    if denied:
-        conn.close()
-        return denied
-    term = resolve_term(conn, request.args.get("term_id", type=int))
-    if not term:
-        conn.close()
-        flash("No term set yet.", "error")
-        return redirect(url_for("dashboard"))
-    students = conn.execute(
-        "SELECT s.id FROM students s "
-        "LEFT JOIN enrollments e ON e.student_id = s.id AND e.session_id = ? "
-        "WHERE COALESCE(e.class_id, s.class_id) = ? AND s.is_active=1 ORDER BY s.last_name",
-        (term["session_id"], class_id),
-    ).fetchall()
-    class_row = conn.execute("SELECT * FROM classes WHERE id=?", (class_id,)).fetchone()
-    if not students:
-        conn.close()
-        flash("No students found for this class/term.", "error")
-        return redirect(url_for("class_results_list", class_id=class_id, term_id=term["id"]))
-    with reuse_calculations({}):
-        context = _class_sheets_context((build_result_data(conn, row["id"], term["id"]) for row in students), term)
-    conn.close()
-    back_url = url_for("class_results_list", class_id=class_id, term_id=term["id"])
-    context.update(page_title=f"{class_row['name']} — {term['name']} Results",
-                   pdf_url=url_for("class_results_pdf", class_id=class_id, term_id=term["id"]),
-                   back_url=back_url, autoprint=request.args.get("auto") == "1")
-    return render_template("result_print.html", **context)
+    """Print All uses the same completed PDF as Download All, opened in the browser's PDF viewer."""
+    return redirect(url_for("class_results_pdf", class_id=class_id, term_id=request.args.get("term_id", type=int), inline=1))
 
 
 @app.route("/classes")

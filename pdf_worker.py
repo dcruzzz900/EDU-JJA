@@ -11,6 +11,7 @@ and is queued again at the next start.
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import signal
@@ -45,6 +46,11 @@ def heartbeat_path(store) -> str:
 def drain_child() -> None:
     # This second copy of the app must not start the web service's background services.
     os.environ.update(PDF_JOB_MODE="worker", BACKUP_SCHEDULER="0", DB_HEALTH_INTERVAL_HOURS="0")
+    with contextlib.suppress(OSError, AttributeError):       # web requests first; if memory runs out, this process goes first
+        os.nice(10)
+    with contextlib.suppress(OSError):
+        with open("/proc/self/oom_score_adj", "w") as fh:
+            fh.write("500")
     import app as application
     store, _consumer = application._pdf_job_runtime()
     pdf_jobs.drain(store, application.render_pdf_job, stopping=lambda: _stop)

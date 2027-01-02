@@ -144,7 +144,13 @@ class BackupScheduler:
         count = att.get("count", 0) + 1 if att.get("slot") == slot else 1
         self._publish(attempts={"slot": slot, "count": count, "last_at": bs.iso(now)})
         LOGGER.info("scheduled backup starting (slot %s, attempt %d)", slot, count)
-        result = self.manager.run_backup("daily", actor="scheduler")
+        import docengine                                     # never at the same moment as a large document
+        from db import INSTANCE_DIR
+        try:
+            with docengine.heavy_task(docengine.cache_dir(os.path.join(INSTANCE_DIR, "doc_cache")), wait_s=600):
+                result = self.manager.run_backup("daily", actor="scheduler")
+        except docengine.LowResources:
+            result = {"ok": False, "stage": "busy"}
         if not result.get("ok") and result.get("stage") != "busy":
             LOGGER.error("scheduled backup attempt %d failed at %s; will retry in %d min", count, result.get("stage"), self.retry_after_s // 60)
         return result
