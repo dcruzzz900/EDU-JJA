@@ -1003,7 +1003,7 @@ def _public_auth_school(conn=None):
     if g.get("portal_school") is not None:
         return g.portal_school
     own_conn = conn is None
-    conn = conn or render_db()
+    conn = conn or get_db()
     try:
         sid = session.get("school_id")
         if sid:
