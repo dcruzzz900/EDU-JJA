@@ -6,7 +6,7 @@ from test_result_download_matches_print import CODE as SETUP
 CODE = SETUP.split("html_pdf.engine_available")[0] + r'''
 cls, sid = student["class_id"], school["id"]
 total = db.get_db().execute("SELECT COUNT(*) FROM students WHERE class_id=? AND is_active=1", (cls,)).fetchone()[0]
-urls = [f"/class/{cls}/results_pdf?term_id={term}", f"/class/{cls}/results_print?term_id={term}"]
+urls = [f"/class/{cls}/results_pdf?term_id={term}", f"/class/{cls}/results_print?term_id={term}", f"/class/{cls}/results_sheets?term_id={term}"]
 
 # offline preparation never builds PDFs, print views or student profiles
 for u in urls + [urls[0] + "&background=1", f"/result/{student['id']}/pdf", f"/students/{student['id']}/profile"]:
