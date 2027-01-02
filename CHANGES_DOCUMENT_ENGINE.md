@@ -18,3 +18,8 @@ Finished PDFs are cached on local or persistent disk only (not R2/S3). Only clas
 
 ## Deploy
 Back up, copy the files into the project root, commit, redeploy. No migration or new package.
+
+## Same layout for bulk and single results
+On hosts without memory for a server browser, Print All and Download All now open one page that loads the single-print
+sheet 10 students at a time; Download is "Save as PDF" in the print window. E-mailed result attachments still use the
+server-drawn layout. PDF_DOWNLOAD_FALLBACK=drawn restores the previous direct file.

@@ -26,7 +26,7 @@ STAFF_OUTPUT_PATTERNS = [
     (re.compile(r"^/result/(\d+)/(?:pdf|print|email)$"), "student"),
     (re.compile(r"^/cumulative/student/(\d+)/(?:pdf|print)$"), "student"),
     (re.compile(r"^/broadsheet/(\d+)/(?:pdf|print)$"), "class"),
-    (re.compile(r"^/class/(\d+)/(?:results_pdf|results_print|email_results)$"), "class"),
+    (re.compile(r"^/class/(\d+)/(?:results_pdf|results_print|results_sheets|email_results)$"), "class"),
 ]
 STAFF_VIEW_PATTERNS = [
     (re.compile(r"^/result/(\d+)$"), "student"),

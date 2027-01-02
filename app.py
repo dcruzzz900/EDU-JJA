@@ -471,7 +471,7 @@ def _prepare_skips_heavy_pages():
     protects devices that still run an older service worker."""
     if request.headers.get("X-SH-Prepare") == "1":
         name = request.endpoint or ""
-        if name.endswith(("_pdf", "_print")) or name.startswith("pdf_job") or name == "student_profile":
+        if name.endswith(("_pdf", "_print", "_sheets")) or name.startswith("pdf_job") or name == "student_profile":
             return "", 204
 
 
@@ -1679,7 +1679,7 @@ TEACHING_ONLY_ROLES = {"Teacher", "Subject Teacher", "Class Teacher / Form Teach
 # Every staff route that sends or prints a result sheet, broadsheet or result report. Enforced centrally in _guard_result_downloads().
 RESULT_DOWNLOAD_ENDPOINTS = frozenset({
     "broadsheet_pdf", "broadsheet_print", "result_pdf", "result_print", "cumulative_result_pdf", "cumulative_result_print",
-    "class_results_pdf", "class_results_print", "pdf_job_page", "pdf_job_status", "pdf_job_download", "pdf_job_retry", "pdf_job_cancel", "student_profile_pdf",
+    "class_results_pdf", "class_results_print", "class_results_sheets", "pdf_job_page", "pdf_job_status", "pdf_job_download", "pdf_job_retry", "pdf_job_cancel", "student_profile_pdf",
     "report_broadsheet", "report_subject_performance", "report_student_history",
 })
 
@@ -10143,6 +10143,12 @@ def class_results_pdf(class_id):
         conn.close()
         flash("No term set yet.", "error")
         return redirect(url_for("dashboard"))
+    if (choose_class_renderer() == "drawn" and os.environ.get("PDF_DOWNLOAD_FALLBACK") != "drawn"
+            and (os.environ.get("PDF_CLASS_ENGINE") or "").strip().lower() != "simple"):
+        conn.close()
+        inline = request.args.get("inline") == "1"
+        return redirect(url_for("class_results_print", class_id=class_id, term_id=term["id"], auto=1,
+                                save=None if inline else 1))
     students = conn.execute(
         "SELECT s.* FROM students s "
         "LEFT JOIN enrollments e ON e.student_id = s.id AND e.session_id = ? "
@@ -10201,8 +10207,69 @@ def class_results_pdf(class_id):
 @app.route("/class/<int:class_id>/results_print")
 @login_required()
 def class_results_print(class_id):
-    """Print All uses the same completed PDF as Download All, opened in the browser's PDF viewer."""
-    return redirect(url_for("class_results_pdf", class_id=class_id, term_id=request.args.get("term_id", type=int), inline=1))
+    """Print All / Download All for a whole class: the single print view's own sheet, stylesheet and fit script. The page
+    fetches the sheets a few at a time, so the server never holds the whole class in memory."""
+    conn = get_db()
+    denied = require_class_result_access(conn, class_id)
+    if denied:
+        conn.close()
+        return denied
+    term = resolve_term(conn, request.args.get("term_id", type=int))
+    if not term:
+        conn.close()
+        flash("No term set yet.", "error")
+        return redirect(url_for("dashboard"))
+    if choose_class_renderer() == "browser" and request.args.get("save") != "1":
+        conn.close()            # this host can build the identical PDF itself
+        return redirect(url_for("class_results_pdf", class_id=class_id, term_id=term["id"], inline=1))
+    ids = _class_student_ids(conn, class_id, term)
+    class_row = conn.execute("SELECT * FROM classes WHERE id=?", (class_id,)).fetchone()
+    if not ids:
+        conn.close()
+        flash("No students found for this class/term.", "error")
+        return redirect(url_for("class_results_list", class_id=class_id, term_id=term["id"]))
+    with reuse_calculations({}):
+        first = build_result_data(conn, ids[0], term["id"])
+    conn.close()
+    context = dict(first, term=term, student_full_name=student_full_name, total_sheets=len(ids),
+                   sheets_url=url_for("class_results_sheets", class_id=class_id, term_id=term["id"]),
+                   page_title=f"{class_row['name']} — {term['name']} Results", pdf_url="",
+                   back_url=url_for("class_results_list", class_id=class_id, term_id=term["id"]),
+                   autoprint=request.args.get("auto") == "1")
+    return render_template("result_print.html", **context)
+
+
+def _class_student_ids(conn, class_id, term):
+    return [r["id"] for r in conn.execute(
+        "SELECT s.id FROM students s LEFT JOIN enrollments e ON e.student_id = s.id AND e.session_id = ? "
+        "WHERE COALESCE(e.class_id, s.class_id) = ? AND s.is_active=1 ORDER BY s.last_name, s.first_name, s.id",
+        (term["session_id"], class_id)).fetchall()]
+
+
+@app.route("/class/<int:class_id>/results_sheets")
+@login_required()
+def class_results_sheets(class_id):
+    """A few finished sheets (HTML) for the class print page."""
+    conn = get_db()
+    denied = require_class_result_access(conn, class_id)
+    if denied:
+        conn.close()
+        return denied
+    term = resolve_term(conn, request.args.get("term_id", type=int))
+    if not term:
+        conn.close()
+        return "No term set.", 404
+    ids = _class_student_ids(conn, class_id, term)
+    offset = max(0, request.args.get("offset", 0, type=int))
+    with reuse_calculations({}):
+        data = [build_result_data(conn, i, term["id"]) for i in ids[offset:offset + 10]]
+    html = "".join(f'<div class="rs-page">{sheet}</div>' for sheet in _class_sheets_context(data, term)["sheets"]) if data else ""
+    conn.close()
+    response = make_response(html)
+    response.headers["X-Total"] = str(len(ids))
+    response.headers["X-Count"] = str(len(data))
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @app.route("/classes")
