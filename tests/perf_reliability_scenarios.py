@@ -279,11 +279,14 @@ def spy(job_id_, **fields):
 
 
 html_pdf.render_documents, store.update = flaky, spy
+import db, shutil                                                             # noqa: E402
+CACHE = os.path.join(db.INSTANCE_DIR, "doc_cache")
+shutil.rmtree(CACHE, ignore_errors=True)                                      # an unchanged class would be reused, not rebuilt
 admin = client_for(first["id"])
 big = job_id(admin.get(CLASS + "&background=1&scale=1.05"))
 job = store.claim_next()
 pdf_jobs.run_job(store, job, A.render_pdf_job)
-parts = [f for f in os.listdir(store.dir) if f.startswith(big + ".part-")]
+parts = [f for f in os.listdir(CACHE) if f.endswith(".part")]
 check("a failure keeps the finished batches", store.read(big)["status"] == "failed" and len(parts) == 2, (store.read(big), parts))
 check("progress was reported per batch", seen_progress == [6, 12], seen_progress)
 calls.clear(); seen_progress.clear()
@@ -303,7 +306,7 @@ check("pages follow the class order", [int(m.group(1)) for m in names if m] == [
 images = {o.indirect_reference.idnum for p in pages for o in p["/Resources"].get("/XObject", {}).values()
           if o.get("/Subtype") == "/Image"}
 check("the repeated logo is stored once, not once per page", 0 < len(images) <= 3, len(images))
-check("batch files are removed afterwards", not [f for f in os.listdir(store.dir) if ".part-" in f])
+check("batch files are removed afterwards", not [f for f in os.listdir(CACHE) if f.endswith(".part")])
 html_pdf.render_documents, store.update = real_render, real_update
 os.environ.pop("PDF_BATCH_SIZE")
 
