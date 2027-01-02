@@ -26,7 +26,7 @@ STAFF_OUTPUT_PATTERNS = [
     (re.compile(r"^/result/(\d+)/(?:pdf|print|email)$"), "student"),
     (re.compile(r"^/cumulative/student/(\d+)/(?:pdf|print)$"), "student"),
     (re.compile(r"^/broadsheet/(\d+)/(?:pdf|print)$"), "class"),
-    (re.compile(r"^/class/(\d+)/(?:results_pdf|results_print|results_sheets|email_results)$"), "class"),
+    (re.compile(r"^/class/(\d+)/(?:results_pdf|results_print|email_results)$"), "class"),
 ]
 STAFF_VIEW_PATTERNS = [
     (re.compile(r"^/result/(\d+)$"), "student"),
@@ -415,8 +415,10 @@ def register_v63(app, h):
             # V104: freeze the sheet design/configuration as it is NOW; later changes never touch this published result.
             try:
                 import json as _json
+                _old = conn.execute("SELECT sheet_snapshot FROM result_publication WHERE school_id=? AND class_id=? AND term_id=?", (school_id, class_id, term_id)).fetchone()
+                _kept = _json.loads((_old["sheet_snapshot"] if _old else None) or "{}").get("_cohort")      # V165: keep the frozen class list on republish
                 conn.execute("UPDATE result_publication SET sheet_snapshot=? WHERE school_id=? AND class_id=? AND term_id=?",
-                             (_json.dumps(result_sheet_settings(conn, school_id)), school_id, class_id, term_id))
+                             (_json.dumps(dict(result_sheet_settings(conn, school_id), **({"_cohort": _kept} if _kept else {}))), school_id, class_id, term_id))
                 conn.commit()
             except Exception:
                 pass
@@ -478,8 +480,6 @@ def register_v63(app, h):
             held, position = h["user_roles_and_position"](conn, u["id"], school_id)
             if position in h["DOWNLOAD_LEADERSHIP_POSITIONS"] or (held & h["DOWNLOAD_LEADERSHIP_ROLES"]):
                 return "always"
-            if u["role"] == "teacher" and position not in h["FULL_ACCESS_POSITIONS"] and held <= h["TEACHING_ONLY_ROLES"]:
-                return "never"
             return ""
         locks = {u["id"]: download_locked(u) for u in staff}
         if request.method == "POST":

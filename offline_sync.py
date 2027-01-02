@@ -43,6 +43,8 @@ UNSAFE = ("POST", "PUT", "PATCH", "DELETE")
 CHANGE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 SCORE_PATH = re.compile(r"^/api/scores/(\d+)/(\d+)/row$")
 ROLL_CALL_PATH = re.compile(r"^/my-class/(\d+)/roll-call$")
+STUDENT_EDIT_PATH = re.compile(r"^/my-class/(\d+)/students/(\d+)/edit$")
+STUDENT_FIELDS = ("admission_no", "first_name", "last_name", "other_names", "gender", "date_of_birth", "status", "parent_name", "phone", "religion")
 SCORE_FIELDS = ("ca1", "ca2", "ca3", "exam")
 MAX_STORED_BODY = 20000
 CLAIM_TTL = 60                                   # seconds a 'processing' claim is honoured before another request may take it over
@@ -108,6 +110,7 @@ def init_offline_sync(app, *, login_required, current_term, get_csrf_token, comp
                   compute_total=compute_total, grade_for=grade_for, student_full_name=student_full_name)
     _register_routes()
     app.jinja_env.globals["sh_attendance_version"] = attendance_version
+    app.jinja_env.globals["student_version"] = student_version
     app.register_blueprint(sync_bp)
     app.before_request(_sync_before)
     app.after_request(_sync_after)
@@ -144,6 +147,9 @@ def _sync_before():
         m = SCORE_PATH.match(request.path)
         if m:
             return _check_score_conflict(conn, int(m.group(1)), int(m.group(2)))
+        m = STUDENT_EDIT_PATH.match(request.path)
+        if m:
+            return _check_student_conflict(conn, int(m.group(1)), int(m.group(2)))
         m = ROLL_CALL_PATH.match(request.path)
         if m:
             stale = _check_stale_attendance(conn, int(m.group(1)))
@@ -342,6 +348,43 @@ def _attendance_summary(state):
     for v in state.values():
         counts[v] = counts.get(v, 0) + 1
     return ", ".join(f"{n} {k}" for k, n in sorted(counts.items())) or "nothing recorded"
+
+
+def student_version(row):
+    """Short fingerprint of the details the roster edit form changes. The form carries it as 'base_version'."""
+    keys = row.keys()
+    text = "|".join(str(row[f] or "").strip() for f in STUDENT_FIELDS if f in keys)
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:12]
+
+
+def _check_student_conflict(conn, class_id, student_id):
+    """Replayed student edit. If the record changed since this device loaded it and the new values differ from what the server now holds,
+    park it for review instead of overwriting someone else's newer change."""
+    school_id = session.get("school_id")
+    row = conn.execute("SELECT * FROM students WHERE id=? AND class_id=? AND school_id=?", (student_id, class_id, school_id)).fetchone()
+    base = request.form.get("base_version")
+    if not row or not base or base == student_version(row):
+        return None                                  # nothing newer on the server: the normal route applies it
+    keys = row.keys()
+    incoming = {f: (request.form.get(f) or "").strip() for f in STUDENT_FIELDS if f in keys and f in request.form}
+    current = {f: str(row[f] or "").strip() for f in incoming}
+    key = f"student:{student_id}"
+    if incoming == current:
+        out = {"ok": True, "noop": True, "auto_resolved": True, "messages": ["The student record already has these details."], "location": request.path}
+        _record_change(conn, "applied", 200, out, "student", key)
+        conn.commit()
+        return jsonify(out)
+    changed = {f: {"offline": incoming[f], "server": current[f]} for f in incoming if incoming[f] != current[f]}
+    cid = _park_conflict(conn, kind="student_conflict", entity_key=key,
+                         client_payload={"form": {k: v for k, v in request.form.items() if k != "csrf_token"}, "captured_at": g.sync_change["captured_at"],
+                                         "base_version": base, "changed": changed},
+                         server_payload={"student_id": student_id, "version": student_version(row), "values": current},
+                         reason="This student's record was changed by someone else while this device was offline", sensitive=1)
+    out = {"ok": False, "conflict": True, "conflict_id": cid,
+           "error": "This student's details were changed by someone else while you were offline. Review it in the Sync Center."}
+    _record_change(conn, "conflict", 409, out, "student", key)
+    conn.commit()
+    return jsonify(out), 409
 
 
 def _check_attendance_conflict(conn, class_id):

@@ -25,7 +25,6 @@ import logging
 import os
 import re
 import secrets
-import shutil
 import threading
 import time
 from typing import Any, Callable, Mapping
@@ -199,18 +198,6 @@ class PdfJobStore:
             self._write(job)
             return job
 
-    def cancel(self, job_id: str) -> bool:
-        with self._locked():
-            job = self._load(job_id)
-            if not job or job.get("status") not in ACTIVE:
-                return False
-            job.update(status=FAILED, error="Cancelled.", cancelled=True, session=None, updated_at=self.clock())
-            self._write(job)
-            return True
-
-    def is_cancelled(self, job_id: str) -> bool:
-        return bool((self._load(job_id) or {}).get("cancelled"))
-
     def retry(self, job_id: str, *, session: dict) -> dict | None:
         """Queue a failed job again (with the caller's CURRENT session, so today's permissions apply).  None if not retryable."""
         with self._locked():
@@ -307,26 +294,18 @@ def run_job(store: PdfJobStore, job: dict, render: Callable[[dict], Any], *, bea
             store.update(job_id, status=DONE, result=data, error=None)
             status = DONE
             return status
+        data = data.getvalue() if isinstance(data, io.BytesIO) else bytes(data)
+        if not data.startswith(b"%PDF"):
+            raise RuntimeError("the renderer did not produce a PDF")
         final = store.pdf_path(job_id)
         tmp = final + ".tmp"
-        if isinstance(data, os.PathLike):                                # a finished file: copy it in small pieces
-            shutil.copyfile(data, tmp)
-        else:
-            data = data.getvalue() if isinstance(data, io.BytesIO) else bytes(data)
-            with open(tmp, "wb") as fh:
-                fh.write(data)
-                fh.flush()
-                os.fsync(fh.fileno())
-        with open(tmp, "rb") as fh:
-            if fh.read(4) != b"%PDF":
-                raise RuntimeError("the renderer did not produce a PDF")
-        size = os.path.getsize(tmp)
-        if store.is_cancelled(job_id):
-            os.remove(tmp)
-            return status
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp, final)                                               # the file appears only when complete
         stop.set()
-        store.update(job_id, status=DONE, bytes=size, error=None)
+        store.update(job_id, status=DONE, bytes=len(data), error=None)
         status = DONE
     except Exception as exc:                                                 # one bad job must not stop the queue
         stop.set()

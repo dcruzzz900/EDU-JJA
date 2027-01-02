@@ -1,4 +1,4 @@
-from flask import (has_request_context, Response,
+from flask import (has_request_context,
     Flask, render_template, request, redirect, url_for, session, flash,
     send_file, send_from_directory, g, jsonify, make_response, got_request_exception, abort,
 )
@@ -7,13 +7,12 @@ from werkzeug.utils import secure_filename
 from werkzeug.middleware.proxy_fix import ProxyFix
 from functools import wraps
 import gzip
+from markupsafe import escape
 import os
 import csv_import as csvi
 import serial_numbers
 import perf_monitor
 import pdf_batches
-import docengine
-import pathlib
 import http_cache
 import config_check
 import screen_media
@@ -184,53 +183,18 @@ def build_broadsheet_pdf(class_row, term, subjects, rows, **kw):
     return broadsheet_layout.draw_pdf(data, layout, rs.get("logo_path"))
 
 
-def choose_class_renderer():
-    """"browser" (the same pages as the single print view) only when this host has memory to spare for Chromium;
-    otherwise "drawn" (ReportLab, all six designs).  PDF_CLASS_ENGINE=simple|browser forces one."""
-    engine = (os.environ.get("PDF_CLASS_ENGINE") or "auto").strip().lower()
-    if engine == "simple":
-        return "drawn"
-    if engine != "browser":
-        try:
-            needed = int(os.environ.get("DOC_BROWSER_MIN_MB") or 900) * docengine.MB
-        except ValueError:
-            needed = 900 * docengine.MB
-        if docengine.memory()[1] < needed:
-            return "drawn"
-    return "browser" if html_pdf.engine_available() else "drawn"
-
-
-def _document_version(*extra):
-    """Changes when the sheet design, its code or the print settings change, so an old file is never served."""
-    digest = hashlib.sha256(repr(extra).encode())
-    for name in ("pdf_sheet.py", "pdf_utils.py", "templates/_result_sheet.html", "templates/result_print.html",
-                 "static/css/result-sheet.css"):
-        with contextlib.suppress(OSError):
-            with open(os.path.join(app.root_path, name), "rb") as fh:
-                digest.update(fh.read())
-    return digest.hexdigest()
-
-
 def build_class_results_pdf(data_list, term, **kw):
-    """-> path of one complete class PDF, built a few students at a time by the shared document engine."""
+    if pdf_batches.use_simple_renderer(len(data_list)):          # large class on a small instance: no browser needed
+        return _reportlab_class_pdf(list(data_list), term, **kw)
     job = request.environ.get(PDF_RENDER_MARK) or {}             # set when the background worker is rendering
-    renderer = choose_class_renderer()
-    session_copy = _session_for_pdf() if renderer == "browser" else None
-
-    def render(batch):
-        if renderer == "browser":
-            html = render_template("result_print.html", page_title=term["name"], pdf_url="", back_url="",
-                                   autoprint=False, **_class_sheets_context(batch, term))
-            pdfs = html_pdf.render_documents(app, session_copy, [html])
-            if pdfs:
-                return pdf_batches.join(pdfs)
-        return _reportlab_class_pdf(list(batch), term, **kw).getvalue()
-
-    settings = (renderer, dict(term), {k: v for k, v in kw.items() if not callable(v)})
-    return docengine.generate(
-        data_list.ids, load=data_list.load, render=render, version=_document_version(*settings),
-        scope=f"{current_school_id()}-{term['id']}", work_dir=os.path.join(INSTANCE_DIR, "doc_cache"),
-        progress=job.get("progress"), cancelled=job.get("cancelled"), wait_s=900 if job else 45)
+    session_copy = _session_for_pdf()
+    out = pdf_batches.render(data_list, html_for=lambda batch: [render_template("result_print.html", page_title=term["name"], pdf_url="", back_url="",
+                                                                     autoprint=False, **_class_sheets_context(batch, term))],
+                             render_documents=lambda docs: html_pdf.render_documents(app, session_copy, docs),
+                             parts_dir=job.get("parts_dir"), job_id=job.get("job_id"), progress=job.get("progress"))
+    if out:
+        return out
+    return _reportlab_class_pdf(list(data_list), term, **kw)
 
 
 def pdf_response(buf, download_name):
@@ -326,8 +290,7 @@ def render_pdf_job(job):
     emailing = job.get("kind") == "email_results"
     holder = {"job_id": job["id"], "parts_dir": store.dir,
               "sent": lambda: store.sent_list(job["id"]), "mark_sent": lambda item: store.mark_sent(job["id"], item),
-              "progress": lambda done, total: store.update(job["id"], progress={"done": done, "total": total}),
-              "cancelled": lambda: store.is_cancelled(job["id"])}
+              "progress": lambda done, total: store.update(job["id"], progress={"done": done, "total": total})}
     client = app.test_client()
     base = "https://localhost"                   # the session cookie is Secure in production
     with client.session_transaction(base_url=base) as s:
@@ -346,8 +309,6 @@ def render_pdf_job(job):
                                        "Check Email Settings, then press Try again: only the unsent ones are sent.")
         return summary
     response = client.get(job["path"], base_url=base, environ_overrides={PDF_RENDER_MARK: holder})
-    if response.status_code == 200 and holder.get("file"):
-        return pathlib.Path(holder["file"])
     data = response.get_data()
     if response.status_code == 200 and response.mimetype == "application/pdf":
         return data
@@ -471,7 +432,7 @@ def _prepare_skips_heavy_pages():
     protects devices that still run an older service worker."""
     if request.headers.get("X-SH-Prepare") == "1":
         name = request.endpoint or ""
-        if name.endswith(("_pdf", "_print", "_sheets")) or name.startswith("pdf_job") or name == "student_profile":
+        if name.endswith(("_pdf", "_print")) or name.startswith("pdf_job") or name == "student_profile":
             return "", 204
 
 
@@ -551,6 +512,9 @@ from backup_routes import backup_bp
 app.register_blueprint(backup_bp)
 _backup_restore.install_gate(app, os.path.join(INSTANCE_DIR, "backups", "sqlite"))
 _backup_scheduler.maybe_start()
+import fallback_snapshot
+from db import INSTANCE_DIR as _INSTANCE_DIR, use_postgres as _use_pg
+fallback_snapshot.start(_INSTANCE_DIR, _use_pg)
 
 
 # ---------- CSRF protection ----------
@@ -619,6 +583,36 @@ def _security_headers(response):
     response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
     if request.is_secure or os.environ.get("SESSION_COOKIE_SECURE") == "1" or os.environ.get("FLASK_ENV") == "production":
         response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    return response
+
+
+# ---------- access log: blocked attempts and permission changes (V162) ----------
+ACCESS_CHANGE_ENDPOINTS = frozenset({
+    "set_form_teacher", "assign_teacher", "admin_class_subjects", "set_teacher_position", "toggle_teacher_active", "delete_teacher",
+    "inventory_access", "admin_role_assign", "admin_role_revoke", "admin_role_scope", "admin_role_permissions", "result_permissions",
+})
+
+@app.after_request
+def _record_access_events(response):
+    uid, school = session.get("user_id"), session.get("school_id")
+    if not uid or not school:
+        return response
+    if response.status_code == 403:
+        action, detail = "access_denied", f"{request.method} {request.path}"
+    elif request.method == "POST" and request.endpoint in ACCESS_CHANGE_ENDPOINTS and response.status_code < 400:
+        fields = "; ".join(f"{k}={v[:60]}" for k, v in request.form.items() if not re.search("csrf|password|token", k, re.I))
+        action, detail = "access_change_submitted", f"{request.path} {fields}"
+    else:
+        return response
+    try:
+        conn = get_db()
+        try:
+            log_audit(conn, session.get("role"), session.get("name"), action, detail[:1000], school_id=school)
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        app.logger.warning("access log write failed", exc_info=True)      # logging never breaks the request
     return response
 
 
@@ -886,6 +880,9 @@ def require_scoped_permission(permission, school_level=None, department=None, cl
 def api_health():
     """Public, tiny health check: the server answering and the database answering are reported separately."""
     database = "ok"
+    import db_failover
+    if db_failover.in_fallback():
+        database = "read_only"
     try:
         conn = get_db()
         try:
@@ -1232,7 +1229,7 @@ def portal_logo(school_id):
         bool(school["is_archived"] if "is_archived" in school.keys() else 0)):
         return "", 404
     response = fs_http.serve(STORAGE, NS_LOGOS, school["logo_filename"])
-    response.headers["Cache-Control"] = "no-store, max-age=0"
+    response.headers["Cache-Control"] = "no-cache"        # always checked, so a new logo shows at once; unchanged ones are not re-sent
     return response
 
 
@@ -1270,6 +1267,15 @@ def parent_children(conn, parent_id):
         (parent_id, current_school_id()),
     ).fetchall()
 
+def forbidden(message):
+    """A refused request: HTTP 403 with a plain explanation, never a silent redirect."""
+    if request.path.startswith("/api/") or request.is_json:
+        return jsonify(ok=False, error=message), 403
+    page = ('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Access denied</title>'
+            '<body style="font-family:system-ui,sans-serif;padding:24px;text-align:center"><h1>Access denied</h1><p>{}</p><p><a href="{}">Back to dashboard</a></p>')
+    return page.format(escape(message), url_for("dashboard")), 403
+
+
 def login_required(*roles):
     def decorator(f):
         @wraps(f)
@@ -1290,8 +1296,7 @@ def login_required(*roles):
             if not tenant_ok: session.clear(); flash("Your tenant session is invalid. Please sign in again.","error"); return redirect(url_for("login"))
             if not _school or _school["activation_status"]!="active" or _school["is_suspended"] or _school["is_archived"]: session.clear(); flash("This school is not currently available.","error"); return redirect(url_for("login"))
             if roles and session.get("role") not in roles:
-                flash("You don't have access to that page.", "error")
-                return redirect(url_for("dashboard"))
+                return forbidden("You don't have access to that page.")
             return f(*args, **kwargs)
         return wrapped
     return decorator
@@ -1390,9 +1395,149 @@ def terms_for_session(conn, session_id):
     return sorted(rows, key=term_sort_key)
 
 
+# ---------- published results keep the class list they were published with (V165) ----------
+def publication_row(conn, class_id, term_id):
+    """Status and saved snapshot of a class's result. Read once while a sheet or broadsheet is being built."""
+    return _memo(("publication_row", class_id, term_id), lambda: conn.execute(
+        "SELECT status, sheet_snapshot FROM result_publication WHERE class_id=? AND term_id=?", (class_id, term_id)).fetchone())
+
+
+def published_cohort(conn, class_id, term_id):
+    """Student ids frozen with a published (or reopened) result, or None. Stored inside sheet_snapshot: no schema change."""
+    row = publication_row(conn, class_id, term_id)
+    if row and row["status"] not in ("published", "reopened"):
+        row = None
+    try:
+        return json.loads(row["sheet_snapshot"] or "{}").get("_cohort") if row else None
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def published_value(conn, class_id, term_id, key):
+    row = publication_row(conn, class_id, term_id)
+    if row and row["status"] not in ("published", "reopened"):
+        row = None
+    try:
+        return json.loads(row["sheet_snapshot"] or "{}").get(key) if row else None
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def _latest_published(conn, class_id, session_id, key, upto_term_id=None):
+    for t in conn.execute("SELECT id FROM terms WHERE session_id=? ORDER BY id DESC", (session_id,)).fetchall():
+        if upto_term_id is None or t["id"] <= upto_term_id:
+            value = published_value(conn, class_id, t["id"], key)
+            if value:
+                return value
+    return None
+
+
+def frozen_subjects(conn, ids, live):
+    return conn.execute(f"SELECT * FROM subjects WHERE id IN ({','.join('?' * len(ids))}) ORDER BY name", ids).fetchall() if ids else live
+
+
+def with_frozen_grades(kind):
+    """While building a published result, grade_for uses the scale saved at publication."""
+    def wrap(build):
+        @wraps(build)
+        def run(conn, who, period, *rest, **kw):
+            with reuse_calculations():
+                return inner(conn, who, period, *rest, **kw)
+
+        def inner(conn, who, period, *rest, **kw):
+            if kind == "term_class":
+                bands = published_value(conn, who, period, "_grades")
+            elif kind == "term_student":
+                bands = published_value(conn, student_class_for_term(conn, who, period), period, "_grades")
+            else:
+                class_id = who if kind == "year_class" else student_class_for_session(conn, who, period)
+                bands = _latest_published(conn, class_id, period, "_grades", rest[0] if rest else kw.get("upto_term_id"))
+            before = g.get("frozen_grades")
+            g.frozen_grades = bands
+            try:
+                return build(conn, who, period, *rest, **kw)
+            finally:
+                g.frozen_grades = before
+        return run
+    return wrap
+
+
+def as_published(rows, names, fields):
+    """Show the names saved at publication; everything else stays as the live record."""
+    if not names:
+        return rows
+    return [dict(r, **dict(zip(fields, names[str(r["id"])]))) if str(r["id"]) in names else r for r in rows]
+
+
+STUDENT_NAME_FIELDS = ("first_name", "last_name", "other_names")
+
+
+def session_cohort(conn, class_id, session_id, upto_term_id=None):
+    """Everyone on a frozen class list of this class in any published term of the session (annual results), or []."""
+    ids = []
+    for t in conn.execute("SELECT id FROM terms WHERE session_id=? ORDER BY id", (session_id,)).fetchall():
+        if upto_term_id is None or t["id"] <= upto_term_id:
+            ids += [i for i in (published_cohort(conn, class_id, t["id"]) or []) if i not in ids]
+    return ids
+
+
+def freeze_published_cohorts(conn, school_id):
+    """Record the class list for every published result that has none yet (including ones published before V165)."""
+    rows = conn.execute("SELECT id, class_id, term_id, sheet_snapshot FROM result_publication WHERE school_id=? AND status='published' "
+                        "AND (sheet_snapshot IS NULL OR sheet_snapshot NOT LIKE ? OR sheet_snapshot NOT LIKE ? OR sheet_snapshot NOT LIKE ?)", (school_id, '%"_cohort"%', '%"_grades"%', '%"_names"%')).fetchall()
+    for r in rows:
+        ids = [x["id"] for x in conn.execute(
+            "SELECT s.id FROM students s LEFT JOIN enrollments e ON e.student_id=s.id AND e.session_id=(SELECT session_id FROM terms WHERE id=?) "
+            "WHERE COALESCE(e.class_id, s.class_id)=? AND s.is_active=1", (r["term_id"], r["class_id"])).fetchall()]
+        data = json.loads(r["sheet_snapshot"] or "{}")
+        data.setdefault("_cohort", ids)
+        data.setdefault("_subjects", [x["subject_id"] for x in conn.execute("SELECT subject_id FROM class_subjects WHERE class_id=?", (r["class_id"],)).fetchall()])
+        if data.get("grade_bands"):             # the scale already saved at publication wins over today's
+            data.setdefault("_grades", [[b["min_score"], b["max_score"], b["grade"], b["remark"]] for b in data["grade_bands"]])
+        data.setdefault("_grades", [[x["min_score"], x["max_score"], x["grade"], x["remark"]] for x in conn.execute(
+            "SELECT min_score, max_score, grade, remark FROM grade_scale WHERE school_id=?", (school_id,)).fetchall()])
+        def names_of(table, ids_, fields):
+            found = conn.execute(f"SELECT * FROM {table} WHERE id IN ({','.join('?' * len(ids_))})", ids_).fetchall() if ids_ else []
+            return {str(x["id"]): [x[f] for f in fields if f in x.keys()] for x in found}
+        data.setdefault("_names", names_of("students", data["_cohort"], STUDENT_NAME_FIELDS))
+        data.setdefault("_subject_names", names_of("subjects", data["_subjects"], ("name",)))
+        conn.execute("UPDATE result_publication SET sheet_snapshot=? WHERE id=?", (json.dumps(data), r["id"]))
+    if rows:
+        conn.commit()
+
+
+def _freeze_now():
+    school = session.get("school_id")
+    if request.method != "POST" or not school:
+        return
+    try:
+        conn = get_db()
+        try:
+            freeze_published_cohorts(conn, school)
+        finally:
+            conn.close()
+    except Exception:
+        app.logger.warning("could not record published class lists", exc_info=True)
+
+
+@app.before_request
+def _freeze_before_change():
+    _freeze_now()                    # before anyone is promoted, withdrawn or edited
+
+
+@app.after_request
+def _freeze_after_publish(response):
+    _freeze_now()                    # right after a result is published
+    return response
+
+
 def student_class_for_session(conn, student_id, session_id):
     """Which class this student was in during a given session — mirrors
     student_class_for_term, but keyed directly by session."""
+    for t in conn.execute("SELECT id FROM terms WHERE session_id=? ORDER BY id DESC", (session_id,)).fetchall():
+        for pub in conn.execute("SELECT class_id FROM result_publication WHERE term_id=? AND status IN ('published','reopened')", (t["id"],)).fetchall():
+            if student_id in (published_cohort(conn, pub["class_id"], t["id"]) or []):
+                return pub["class_id"]
     row = conn.execute(
         "SELECT class_id FROM enrollments WHERE student_id=? AND session_id=?",
         (student_id, session_id),
@@ -1416,6 +1561,9 @@ def student_class_for_term(conn, student_id, term_id):
     """Which class this student was actually in during the given term's
     session — falls back to their current class if no enrollment record
     exists for that session (e.g. very old data predating this feature)."""
+    for pub in conn.execute("SELECT class_id FROM result_publication WHERE term_id=? AND status IN ('published','reopened')", (term_id,)).fetchall():
+        if student_id in (published_cohort(conn, pub["class_id"], term_id) or []):
+            return pub["class_id"]
     row = conn.execute(
         "SELECT e.class_id FROM enrollments e JOIN terms t ON t.session_id = e.session_id "
         "WHERE e.student_id=? AND t.id=?", (student_id, term_id),
@@ -1581,6 +1729,26 @@ def teacher_in_school(conn, teacher_id):
     ).fetchone()
 
 
+# Office roles with no academic duty (V170): their general "view" permission does not open students' results.
+NON_ACADEMIC_ROLES = frozenset({
+    "Finance/Bursar", "Bursar / Accountant", "Registrar / Admissions Officer", "Librarian", "Front Desk / Reception Officer",
+    "ICT Officer", "ICT / System Support Officer", "Non-Teaching Staff", "Other Staff", "Attendance Officer",
+    "Guidance/Counselor", "Guidance/Counselling Officer", "Labour Master", "Discipline Master",
+})
+
+
+def office_role_without_results(conn):
+    """True for an office-only account that the admin has given no result permission."""
+    if session.get("role") != "teacher":
+        return False
+    held, _position = user_roles_and_position(conn, session.get("user_id"), current_school_id())
+    held = {r for r in set(held) | {session.get("rbac_role")} if r}
+    if not (held & NON_ACADEMIC_ROLES) or held - NON_ACADEMIC_ROLES - {"Teacher", "Subject Teacher", "Class Teacher / Form Teacher"}:
+        return False
+    granted = conn.execute("SELECT 1 FROM result_workflow_permissions WHERE user_id=? AND granted=1", (session.get("user_id"),)).fetchone()
+    return not granted
+
+
 def require_class_result_access(conn, class_id, permission="view"):
     """Authorize a class using the authenticated user's scoped assignment first,
     then retain the legacy form-teacher/result rule for older accounts."""
@@ -1590,27 +1758,39 @@ def require_class_result_access(conn, class_id, permission="view"):
         return redirect(url_for("dashboard"))
     # Subject Teachers are deliberately excluded from full-result/broadsheet access.
     if session.get("role") == "teacher" and (session.get("rbac_role") or "") == "Subject Teacher":
-        flash("Subject Teachers can access only their assigned subject scores.", "error")
-        return redirect(url_for("dashboard"))
+        return forbidden("Subject Teachers can access only their assigned subject scores.")
     level = class_row["level"] if "level" in class_row.keys() else None
+    if office_role_without_results(conn) and not can_view_class_results(
+            conn, session.get("role"), session.get("position"), session.get("user_id"), class_id):
+        return forbidden("Your office role does not include student results. Ask the School Admin if you need them.")
     if session.get("role") == "teacher" and (session.get("rbac_role") or "") in ("", "Teacher"):
         # The default Teacher role carries no class-wide result permission: only the class's own Form Teacher (or senior
         # staff by position) may see its results/broadsheet.
         if can_view_class_results(conn, session.get("role"), session.get("position"), session.get("user_id"), class_id):
             return None
-        flash("You don't have access to view results for this class.", "error")
-        return redirect(url_for("dashboard"))
+        return forbidden("You don't have access to view results for this class.")
     if can_access_scope(session.get("user_id"), current_school_id(), permission,
                         school_level=level, class_id=class_id):
         return None
     if not can_view_class_results(conn, session.get("role"), session.get("position"), session.get("user_id"), class_id):
-        flash(
-            "You don't have access to view results for this class. Only the principal, "
-            "vice principal, exam officer, and this class's form teacher can view its results.",
-            "error",
-        )
-        return redirect(url_for("dashboard"))
+        return forbidden("You don't have access to view results for this class. Only the principal, "
+            "vice principal, exam officer, and this class's form teacher can view its results.")
     return None
+
+
+@app.context_processor
+def teacher_nav_scope():
+    """Menu visibility for teachers, read from the same assignment tables the routes check."""
+    if session.get("role") != "teacher" or not session.get("user_id"):
+        return {"nav": {"classes": True, "form": True}}
+    conn = get_db()
+    try:
+        senior = is_senior_staff(conn)
+        mine = teacher_assigned_classes(conn, current_school_id(), session["user_id"])
+        form = bool(form_teacher_class_ids(conn, session["user_id"]))
+    finally:
+        conn.close()
+    return {"nav": {"classes": senior or bool(mine), "form": senior or form}}
 
 
 def get_accessible_class_ids(conn, role, position, user_id):
@@ -1669,7 +1849,7 @@ def shows_staff_stats(conn):
 #   * the School Admin, the Principal and the Vice Principal (by position or RBAC role), always;
 #   * other KEY OFFICE HOLDERS (Sub-Admin, Exam Officer, HOD, Registrar, Bursar ...) only when the School Admin has explicitly ticked
 #     "Download / print results" for them on /admin/result-permissions (stored as the 'result.download' grant, no new table);
-#   * never a teacher who holds only teaching roles (Teacher / Subject Teacher / Class Teacher), even if a grant exists for them.
+#   * an ordinary teacher also only with that grant (V161), and only for classes whose results they are already allowed to view.
 # Teachers keep everything else: entering scores, viewing their results, the on-screen broadsheet. Students and parents use their own
 # endpoints (student_result_pdf ... / parent_result_pdf ...) and are not affected.
 RESULT_DOWNLOAD_PERMISSION = "result.download"
@@ -1679,7 +1859,7 @@ TEACHING_ONLY_ROLES = {"Teacher", "Subject Teacher", "Class Teacher / Form Teach
 # Every staff route that sends or prints a result sheet, broadsheet or result report. Enforced centrally in _guard_result_downloads().
 RESULT_DOWNLOAD_ENDPOINTS = frozenset({
     "broadsheet_pdf", "broadsheet_print", "result_pdf", "result_print", "cumulative_result_pdf", "cumulative_result_print",
-    "class_results_pdf", "class_results_print", "class_results_sheets", "pdf_job_page", "pdf_job_status", "pdf_job_download", "pdf_job_retry", "pdf_job_cancel", "student_profile_pdf",
+    "class_results_pdf", "class_results_print", "pdf_job_page", "pdf_job_status", "pdf_job_download", "pdf_job_retry", "student_profile_pdf",
     "report_broadsheet", "report_subject_performance", "report_student_history",
 })
 
@@ -1706,8 +1886,6 @@ def user_can_download_results(conn, user_id, school_id, role):
     held, position = user_roles_and_position(conn, user_id, school_id)
     if position in DOWNLOAD_LEADERSHIP_POSITIONS or (held & DOWNLOAD_LEADERSHIP_ROLES):
         return True
-    if role == "teacher" and position not in FULL_ACCESS_POSITIONS and held <= TEACHING_ONLY_ROLES:
-        return False                                   # a plain teacher: no grant can unlock this
     return v63_core.has_workflow_permission(conn, user_id, RESULT_DOWNLOAD_PERMISSION)
 
 
@@ -5156,6 +5334,13 @@ def admin_subjects():
 @app.route("/admin/subjects/<int:subject_id>/delete", methods=["POST"])
 @login_required("admin", "sub_admin")
 def delete_subject(subject_id):
+    conn = get_db()
+    used = any(subject_id in (published_value(conn, r["class_id"], r["term_id"], "_subjects") or []) for r in conn.execute(
+        "SELECT class_id, term_id FROM result_publication WHERE school_id=? AND status='published'", (current_school_id(),)).fetchall())
+    conn.close()
+    if used:
+        flash("This subject appears in published results, so it cannot be deleted. Reopen those results first.", "error")
+        return redirect(url_for("admin_subjects"))
     if not require_scoped_permission("delete", subject_id=subject_id):
         flash("You do not have permission to delete this subject.", "error")
         return redirect(url_for("admin_subjects"))
@@ -5291,23 +5476,32 @@ def delete_class_subject(cs_id):
 @login_required("admin","sub_admin","teacher")
 def signup_codes():
     conn=get_db(); sid=current_school_id(); role=session.get("role")
+    # A teacher sees and creates only STUDENT codes of the class they are Form Teacher of; staff / parent codes are for administrators.
+    own = None if role in ("admin","sub_admin") else set(form_teacher_class_ids(conn, session["user_id"]))
+    if own is not None and not own: conn.close(); return forbidden("Signup codes are available to Class Teachers and administrators only.")
     if request.method=="POST":
         typ=request.form.get("code_type"); class_id=request.form.get("class_id") or None; student_id=request.form.get("student_id") or None; allowed=typ in ("staff","student","parent_link")
         if typ in ("staff","parent_link") and role not in ("admin","sub_admin"): allowed=False
-        if typ=="student" and role=="teacher" and (not class_id or int(class_id) not in form_teacher_class_ids(conn,session["user_id"])): allowed=False
+        if typ=="student" and role=="teacher" and (not class_id or int(class_id) not in own): allowed=False
+        if role=="teacher" and student_id and not conn.execute("SELECT 1 FROM students WHERE id=? AND class_id=?",(student_id,class_id)).fetchone(): allowed=False
         if not allowed: flash("You don't have permission to create that code.","error")
         else:
             try:
                 code,expires=generate_signup_code(conn,typ,sid,session.get("user_id"),int(class_id) if class_id else None,int(student_id) if student_id else None,max_usage=int(request.form.get("max_usage",1) or 1)); conn.commit(); flash(f"Secure code created: {code} (expires {format_dmy(expires)}).","success")
             except Exception: conn.rollback(); flash("Could not create the signup code.","error")
-    codes=conn.execute("SELECT sc.*,c.name class_name,s.first_name,s.last_name FROM signup_codes sc LEFT JOIN classes c ON c.id=sc.class_id LEFT JOIN students s ON s.id=sc.student_id WHERE sc.school_id=? ORDER BY sc.id DESC",(sid,)).fetchall(); classes=conn.execute("SELECT * FROM classes WHERE school_id=? ORDER BY name",(sid,)).fetchall(); students=conn.execute("SELECT st.id,st.first_name,st.last_name,c.name class_name FROM students st JOIN classes c ON c.id=st.class_id WHERE c.school_id=? AND st.is_active=1 ORDER BY c.name,st.last_name",(sid,)).fetchall(); conn.close(); return render_template("admin_signup_codes.html",codes=codes,classes=classes,students=students)
+    codes=conn.execute("SELECT sc.*,c.name class_name,s.first_name,s.last_name FROM signup_codes sc LEFT JOIN classes c ON c.id=sc.class_id LEFT JOIN students s ON s.id=sc.student_id WHERE sc.school_id=? ORDER BY sc.id DESC",(sid,)).fetchall(); classes=conn.execute("SELECT * FROM classes WHERE school_id=? ORDER BY name",(sid,)).fetchall(); students=conn.execute("SELECT st.id,st.first_name,st.last_name,c.name class_name FROM students st JOIN classes c ON c.id=st.class_id WHERE c.school_id=? AND st.is_active=1 ORDER BY c.name,st.last_name",(sid,)).fetchall()
+    if own is not None:
+        names={c["name"] for c in classes if c["id"] in own}
+        codes=[c for c in codes if c["code_type"]=="student" and c["class_id"] in own]
+        students=[x for x in students if x["class_name"] in names]; classes=[c for c in classes if c["id"] in own]
+    conn.close(); return render_template("admin_signup_codes.html",codes=codes,classes=classes,students=students)
 
 @app.route("/admin/signup-codes/<int:code_id>/revoke",methods=["POST"])
 @login_required("admin","sub_admin","teacher")
 def revoke_signup_code(code_id):
     conn=get_db(); row=conn.execute("SELECT * FROM signup_codes WHERE id=? AND school_id=?",(code_id,current_school_id())).fetchone()
     if not row: conn.close(); flash("Signup code not found.","error"); return redirect(url_for("signup_codes"))
-    if session.get("role") not in ("admin","sub_admin") and row["class_id"] not in form_teacher_class_ids(conn,session["user_id"]): conn.close(); flash("You don't have permission to revoke this code.","error"); return redirect(url_for("signup_codes"))
+    if session.get("role") not in ("admin","sub_admin") and (row["code_type"]!="student" or row["class_id"] not in form_teacher_class_ids(conn,session["user_id"])): conn.close(); flash("You don't have permission to revoke this code.","error"); return redirect(url_for("signup_codes"))
     conn.execute("UPDATE signup_codes SET status='revoked',revoked_at=CURRENT_TIMESTAMP,revoked_by=? WHERE id=?",(session.get("user_id"),code_id)); conn.commit(); conn.close(); flash("Signup code revoked.","success"); return redirect(url_for("signup_codes"))
 
 @app.route("/admin/students", methods=["GET", "POST"])
@@ -5407,10 +5601,59 @@ def admin_students():
     conn.close(); return render_template("admin_students.html",classes=classes,students=students,class_filter=class_filter,student_full_name=student_full_name,new_this_term=new_this_term)
 
 
+# Bulk status change (V173). Transfers stay one at a time: each needs its own destination school.
+BULK_STATUSES = ("Active", "Suspended", "Withdrawn", "Graduated")
+
+
+@app.route("/admin/students/bulk-status", methods=["POST"])
+@login_required("admin", "sub_admin")
+def students_bulk_status():
+    new = request.form.get("new_status", "")
+    reason = request.form.get("reason", "").strip()[:500]
+    ids = list(dict.fromkeys(request.form.getlist("student_ids", type=int)))[:500]
+    back = redirect(url_for("admin_students"))
+    if new not in BULK_STATUSES or not ids:
+        flash("Select at least one student and a status.", "error")
+        return back
+    if new in ("Withdrawn", "Suspended") and not reason:
+        flash(f"A reason is required to mark students {new.lower()}.", "error")
+        return back
+    conn = get_db(); school_id = current_school_id()
+    found = conn.execute(f"SELECT s.* FROM students s JOIN classes c ON c.id=s.class_id WHERE c.school_id=? AND s.id IN ({','.join('?' * len(ids))})",
+                         (school_id, *ids)).fetchall()
+    # every selected student is checked before anything is changed: all or nothing
+    if len(found) != len(ids) or not all(require_scoped_permission("edit", class_id=r["class_id"]) for r in found):
+        conn.close()
+        return forbidden("Your selection includes a student you may not change. Nothing was changed.")
+    school = conn.execute("SELECT tenant_id FROM schools WHERE id=?", (school_id,)).fetchone()
+    today, stamp, changed = v63_core.school_today(conn, school_id), v63_core.server_stamp(), 0
+    for st in found:
+        previous = st["status"] or "Active"
+        if previous == new:
+            continue
+        conn.execute("UPDATE students SET status=?, is_active=?, status_changed_at=? WHERE id=?", (new, 1 if new in ("Active", "Suspended") else 0, stamp, st["id"]))
+        conn.execute("INSERT INTO student_status_history(school_id,tenant_id,student_id,previous_status,new_status,effective_date,reason,changed_by,changed_by_name,changed_by_role,server_timestamp) "
+                     "VALUES (?,?,?,?,?,?,?,?,?,?,?)", (school_id, school["tenant_id"], st["id"], previous, new, today, reason or None,
+                                                       session.get("user_id"), session.get("name"), session.get("role"), stamp))
+        log_audit(conn, session.get("role"), session.get("name"), "student_status_changed", f"{student_full_name(st)}: {previous} -> {new} (bulk)", school_id=school_id)
+        changed += 1
+    conn.commit(); conn.close()
+    gone = "" if new in ("Active", "Suspended") else " They no longer appear in this list."
+    flash(f"{changed} student(s) marked {new}.{gone}", "success")
+    return back
+
+
 @app.route("/admin/students/<int:student_id>/delete", methods=["POST"])
 @login_required("admin", "sub_admin")
 def delete_student(student_id):
     conn = get_db()
+    in_published = any(student_id in (published_cohort(conn, r["class_id"], r["term_id"]) or []) for r in conn.execute(
+        "SELECT class_id, term_id FROM result_publication WHERE school_id=? AND status='published'", (current_school_id(),)).fetchall())
+    if in_published:
+        conn.close()
+        flash("This student appears in published results, so they cannot be deleted. Mark them as withdrawn or inactive instead, "
+              "or reopen those results first.", "error")
+        return redirect(url_for("admin_students"))
     student_scope = conn.execute("SELECT class_id FROM students WHERE id=? AND school_id=?", (student_id, current_school_id())).fetchone()
     if not student_scope or not require_scoped_permission("delete", class_id=student_scope["class_id"]):
         conn.close()
@@ -5718,6 +5961,7 @@ def parent_result(student_id,term_id):
         conn.close(); flash("That published result is not available.","error"); return redirect(url_for("parent_children_page"))
     data=build_result_data(conn,student_id,term_id); conn.close()
     data["rs"] = screen_sheet(data.get("rs"))
+    child = dict(child, **{f: data["student"][f] for f in STUDENT_NAME_FIELDS if f in data["student"].keys()})   # the heading shows the published name too
     return render_template("parent_result.html",child=child,term=term,student_full_name=student_full_name,**data)
 
 @app.route("/parent/children/<int:student_id>/result/<int:term_id>/pdf")
@@ -7347,6 +7591,23 @@ def timetable_export(version_id,fmt):
     return redirect(url_for("timetable_version",version_id=version_id))
 
 
+import library_inventory
+library_inventory.register(app, get_db, log_audit, current_school_id, login_required, forbidden, user_roles_and_position)
+
+
+@app.route("/admin/access-log")
+@login_required("admin")
+def school_access_log():
+    conn = get_db()
+    events = conn.execute("SELECT created_at, actor_name, actor_type, action, details FROM audit_log WHERE school_id=? AND (action LIKE ? "
+                          "OR action LIKE ? OR action LIKE ? OR action LIKE ?) ORDER BY id DESC LIMIT 300",
+                          (current_school_id(), "%permission%", "%denied%", "access_%", "%teacher_assigned%")).fetchall()
+    roles = conn.execute("SELECT a.*, u.name AS user_name FROM role_assignment_audit a LEFT JOIN users u ON u.id=a.user_id "
+                         "WHERE a.school_id=? ORDER BY a.id DESC LIMIT 100", (current_school_id(),)).fetchall()
+    conn.close()
+    return render_template("access_log.html", events=events, roles=roles)
+
+
 @app.route("/my-class")
 @login_required()
 def my_class():
@@ -7356,8 +7617,7 @@ def my_class():
     mine = teacher_assigned_classes(conn, current_school_id(), session["user_id"])
     conn.close()
     if not mine:
-        flash("You are not currently assigned to any class. Please ask your administrator to assign you.", "error")
-        return redirect(url_for("dashboard"))
+        return forbidden("You are not currently assigned to any class. Please ask your administrator to assign you.")
     if len(mine) == 1 and mine[0]["is_form"] and not mine[0]["subjects"]:
         return redirect(url_for("my_class_roster", class_id=mine[0]["id"]))
     return render_template("my_class_picker.html", classes=mine)
@@ -7372,8 +7632,7 @@ def student_attendance_hub():
     class_ids = form_teacher_class_ids(conn, session["user_id"])
     if not class_ids:
         conn.close()
-        flash("You are not currently assigned as a Class/Form Teacher for any class, so there is no student attendance to take. Please ask your administrator to assign you.", "error")
-        return redirect(url_for("dashboard"))
+        return forbidden("You are not currently assigned as a Class/Form Teacher for any class, so there is no student attendance to take. Please ask your administrator to assign you.")
     if len(class_ids) == 1:
         conn.close()
         return redirect(url_for("roll_call", class_id=list(class_ids)[0]))
@@ -7854,7 +8113,7 @@ def my_class_edit_student(class_id, student_id):
 
 # ---------- score entry (teacher) ----------
 
-SCORE_SORT_MODES = ("default", "az", "za")
+SCORE_SORT_MODES = ("default", "az", "za", "fa", "fz")   # az/za = surname, fa/fz = first name
 
 
 def score_sort_mode(raw):
@@ -7869,7 +8128,8 @@ def sort_students_for_scores(students, mode):
     rows = list(students)
     if mode == "default":
         return rows
-    return sorted(rows, key=lambda r: student_full_name(r).casefold(), reverse=(mode == "za"))
+    key = (lambda r: ((r["first_name"] or "").casefold(), student_full_name(r).casefold())) if mode in ("fa", "fz") else (lambda r: student_full_name(r).casefold())
+    return sorted(rows, key=key, reverse=mode in ("za", "fz"))
 
 
 def _score_boot(class_row, subject_row, config, students, existing, grade_bands, lock, sort_mode="default"):
@@ -7881,7 +8141,7 @@ def _score_boot(class_row, subject_row, config, students, existing, grade_bands,
     rows = []
     for st in students:
         ex = existing.get(st["id"])
-        rec = {"id": st["id"], "adm": st["admission_no"], "name": student_full_name(st), "has_row": ex is not None,
+        rec = {"id": st["id"], "adm": st["admission_no"], "name": student_full_name(st), "first": st["first_name"] or "", "has_row": ex is not None,
                "v": ((ex["updated_at"] if "updated_at" in ex.keys() else "") or "") if ex is not None else ""}
         for f in fields:
             rec[f["key"]] = (ex[f["key"]] if ex is not None else None)
@@ -8397,10 +8657,11 @@ def grade_bands_for(conn, school_id, class_id, term_id):
     (saved in result_publication.sheet_snapshot); anything not published, or reopened, follows today's scale."""
     def compute():
         try:
-            row = conn.execute("SELECT status, sheet_snapshot FROM result_publication WHERE school_id=? AND class_id=? AND term_id=?",
-                               (school_id, class_id, term_id)).fetchone()
+            row = publication_row(conn, class_id, term_id)
             if row and row["status"] == "published" and row["sheet_snapshot"]:
-                frozen = json.loads(row["sheet_snapshot"]).get("grade_bands")
+                saved = json.loads(row["sheet_snapshot"])
+                frozen = saved.get("grade_bands") or [
+                    {"min_score": b[0], "max_score": b[1], "grade": b[2], "remark": b[3]} for b in saved.get("_grades") or []]
                 if frozen:
                     return frozen
         except (ValueError, AttributeError):
@@ -8473,6 +8734,7 @@ def rank_with_ties(rows, key):
     return rows
 
 
+@with_frozen_grades("term_class")
 def build_broadsheet_data(conn, class_id, term_id):
     """(subjects, ranked rows) for one class and term. Read-only; callers must not modify the returned rows."""
     return _memo(("broadsheet", current_school_id(), class_id, term_id), lambda: _compute_broadsheet(conn, class_id, term_id))
@@ -8495,9 +8757,15 @@ def _compute_broadsheet(conn, class_id, term_id):
         "WHERE COALESCE(e.class_id, s.class_id) = ? AND s.is_active=1 ORDER BY s.last_name",
         (session_id, class_id),
     ).fetchall()
+    subjects = frozen_subjects(conn, published_value(conn, class_id, term_id, "_subjects"), subjects)
+    frozen = published_cohort(conn, class_id, term_id)
+    if frozen:
+        students = conn.execute(f"SELECT * FROM students WHERE id IN ({','.join('?' * len(frozen))}) ORDER BY last_name", frozen).fetchall()
 
     bands = grade_bands_for(conn, school_id, class_id, term_id)
     scores = load_scores(conn, [st["id"] for st in students], [x["id"] for x in subjects], [term_id])
+    subjects = as_published(subjects, published_value(conn, class_id, term_id, "_subject_names"), ("name",))
+    students = as_published(students, published_value(conn, class_id, term_id, "_names"), STUDENT_NAME_FIELDS)
     rows = []
     for st in students:
         subj_scores = {}
@@ -8558,6 +8826,7 @@ def only_activated_terms(conn, terms, keep_term_id=None):
     return out
 
 
+@with_frozen_grades("year_class")
 def build_cumulative_broadsheet_data(conn, class_id, session_id, upto_term_id=None):
     return _memo(("cumulative", current_school_id(), class_id, session_id, upto_term_id),
                  lambda: _compute_cumulative_broadsheet(conn, class_id, session_id, upto_term_id))
@@ -8591,11 +8860,17 @@ def _compute_cumulative_broadsheet(conn, class_id, session_id, upto_term_id=None
         "WHERE COALESCE(e.class_id, s.class_id) = ? AND s.is_active=1 ORDER BY s.last_name",
         (session_id, class_id),
     ).fetchall()
+    subjects = frozen_subjects(conn, _latest_published(conn, class_id, session_id, "_subjects", upto_term_id), subjects)
+    frozen = session_cohort(conn, class_id, session_id, upto_term_id)
+    if frozen:
+        students = conn.execute(f"SELECT * FROM students WHERE id IN ({','.join('?' * len(frozen))}) ORDER BY last_name", frozen).fetchall()
 
     # V97: the new Cumulative/Annual result sheet shows, per subject, a position for EACH term
     # (not just the overall cumulative one) -- exactly the same per-term/per-subject ranking the
     # regular single-term sheet already shows via compute_subject_positions, just run once per
     # term here so every term column on the cumulative table gets its own "Pos." figure.
+    subjects = as_published(subjects, _latest_published(conn, class_id, session_id, "_subject_names", upto_term_id), ("name",))
+    students = as_published(students, _latest_published(conn, class_id, session_id, "_names", upto_term_id), STUDENT_NAME_FIELDS)
     cohort_ids = [s["id"] for s in students]
     subject_ids = [s["id"] for s in subjects]
     scores = load_scores(conn, cohort_ids, subject_ids, [t["id"] for t in terms])
@@ -8672,8 +8947,10 @@ def _cum_next_resumes(conn, student_id, session_id, upto_term_id):
     return resolve_next_term_resumes(conn, row, student_id) if row else None
 
 
+@with_frozen_grades("year_student")
 def build_cumulative_result_data(conn, student_id, session_id, upto_term_id=None):
     student = conn.execute("SELECT * FROM students WHERE id=?", (student_id,)).fetchone()
+    student = as_published([student], _latest_published(conn, student_class_for_session(conn, student_id, session_id), session_id, "_names", upto_term_id), STUDENT_NAME_FIELDS)[0] if student else student
     class_id = student_class_for_session(conn, student_id, session_id)
     class_row = conn.execute("SELECT * FROM classes WHERE id=?", (class_id,)).fetchone()
     subjects, terms, rows = build_cumulative_broadsheet_data(conn, class_id, session_id, upto_term_id)
@@ -8834,18 +9111,7 @@ def pdf_job_page(job_id):
         return "That PDF job was not found (it may have expired).", 404
     back = request.args.get("back", "")
     back = back if back.startswith("/") and not back.startswith("//") else None      # same-site paths only
-    return render_template("pdf_job.html", job=_pdf_jobs.public_view(job), back_url=back,
-                           want_print="inline=1" in (job.get("path") or ""))
-
-
-@app.route("/pdf-jobs/<job_id>/cancel", methods=["POST"])
-@login_required()
-def pdf_job_cancel(job_id):
-    if not _owned_pdf_job(job_id):
-        return "That PDF job was not found (it may have expired).", 404
-    store, _local = _pdf_job_runtime()
-    store.cancel(job_id)
-    return redirect(url_for("pdf_job_page", job_id=job_id))
+    return render_template("pdf_job.html", job=_pdf_jobs.public_view(job), back_url=back)
 
 
 @app.route("/pdf-jobs/<job_id>/status")
@@ -8887,7 +9153,7 @@ def pdf_job_download(job_id):
     path = store.pdf_path(job_id) if job else None
     if not job or job["status"] != _pdf_jobs.DONE or not path or not os.path.exists(path):
         return "That PDF is not ready or has expired.", 404
-    return send_file(path, mimetype="application/pdf", as_attachment=request.args.get("inline") != "1", download_name=job["filename"])
+    return send_file(path, mimetype="application/pdf", as_attachment=True, download_name=job["filename"])
 
 
 @app.route("/cumulative/<int:class_id>")
@@ -9247,8 +9513,10 @@ def class_teacher_sign_date(conn, class_id, term_id):
     return date, (max(signers) if signers else None)
 
 
+@with_frozen_grades("term_student")
 def build_result_data(conn, student_id, term_id):
     student = conn.execute("SELECT * FROM students WHERE id=?", (student_id,)).fetchone()
+    student = as_published([student], published_value(conn, student_class_for_term(conn, student_id, term_id), term_id, "_names"), STUDENT_NAME_FIELDS)[0] if student else student
     historical_class_id = student_class_for_term(conn, student_id, term_id)
     class_row = conn.execute("SELECT * FROM classes WHERE id=?", (historical_class_id,)).fetchone()
     subjects, rows = build_broadsheet_data(conn, historical_class_id, term_id)
@@ -9492,6 +9760,13 @@ def result(student_id):
     data = build_result_data(conn, student_id, term["id"])
     all_traits = conn.execute("SELECT * FROM skill_traits WHERE school_id=? ORDER BY category, name", (current_school_id(),)).fetchall()
     all_terms = all_terms_for_school(conn)
+    order = [r["id"] for r in conn.execute(
+        "SELECT s.id FROM students s JOIN classes c ON c.id=COALESCE((SELECT e.class_id FROM enrollments e JOIN terms t ON t.session_id=e.session_id "
+        "WHERE e.student_id=s.id AND t.id=? LIMIT 1), s.class_id) WHERE c.id=? AND c.school_id=? AND s.is_active=1 ORDER BY s.last_name, s.first_name, s.id",
+        (term["id"], historical_class_id, current_school_id()))]
+    at = order.index(student_id) if student_id in order else None
+    prev_id = order[at - 1] if at else None
+    next_id = order[at + 1] if at is not None and at + 1 < len(order) else None
     class_row_for_flags = data.get("class_row")
     can_teacher_comment_flag = can_edit_teacher_comment(conn, class_row_for_flags["id"]) if class_row_for_flags else False
     # Rating inputs: every active trait, grouped under its configured domain, with the student's current rating.
@@ -9506,7 +9781,7 @@ def result(student_id):
     conn.close()
     data["rs"] = screen_sheet(data.get("rs"))
     return render_template(
-        "result.html", term=term, all_traits=all_traits, student_full_name=student_full_name,
+        "result.html", prev_id=prev_id, next_id=next_id, term=term, all_traits=all_traits, student_full_name=student_full_name,
         all_terms=all_terms, rating_groups=rating_groups, can_teacher_comment=can_teacher_comment_flag,
         can_principal_comment=can_edit_principal_comment(), **data
     )
@@ -9703,6 +9978,7 @@ def parent_cumulative_result(student_id):
             return redirect(url_for("parent_children_page"))
         session_terms = terms_for_session(conn, session_row["id"])
         data = build_cumulative_result_data(conn, student_id, session_row["id"], selected_term["id"])
+        child = dict(child, **{f: data["student"][f] for f in STUDENT_NAME_FIELDS if f in data["student"].keys()})
         rs = result_sheet_settings(conn, current_school_id())
         all_sessions = conn.execute(
             "SELECT * FROM sessions WHERE school_id=? ORDER BY id DESC", (session["school_id"],)
@@ -9737,6 +10013,7 @@ def parent_cumulative_result_print(student_id):
             flash("That cumulative result isn't published yet.", "error")
             return redirect(url_for("parent_children_page"))
         data = build_cumulative_result_data(conn, student_id, session_row["id"], selected_term["id"])
+        child = dict(child, **{f: data["student"][f] for f in STUDENT_NAME_FIELDS if f in data["student"].keys()})
         rs = result_sheet_settings(conn, current_school_id())
         return render_template(
             "cumulative_result_print.html", academic_session=session_row, selected_term=selected_term, rs=rs,
@@ -10143,16 +10420,10 @@ def class_results_pdf(class_id):
         conn.close()
         flash("No term set yet.", "error")
         return redirect(url_for("dashboard"))
-    if (choose_class_renderer() == "drawn" and os.environ.get("PDF_DOWNLOAD_FALLBACK") != "drawn"
-            and (os.environ.get("PDF_CLASS_ENGINE") or "").strip().lower() != "simple"):
-        conn.close()
-        inline = request.args.get("inline") == "1"
-        return redirect(url_for("class_results_print", class_id=class_id, term_id=term["id"], auto=1,
-                                save=None if inline else 1))
     students = conn.execute(
         "SELECT s.* FROM students s "
         "LEFT JOIN enrollments e ON e.student_id = s.id AND e.session_id = ? "
-        "WHERE COALESCE(e.class_id, s.class_id) = ? AND s.is_active=1 ORDER BY s.last_name, s.first_name, s.id",
+        "WHERE COALESCE(e.class_id, s.class_id) = ? AND s.is_active=1 ORDER BY s.last_name",
         (term["session_id"], class_id),
     ).fetchall()
     class_row = conn.execute("SELECT * FROM classes WHERE id=?", (class_id,)).fetchone()
@@ -10160,11 +10431,17 @@ def class_results_pdf(class_id):
         conn.close()
         flash("No students found for this class/term.", "error")
         return redirect(url_for("class_results_list", class_id=class_id, term_id=term["id"]))
+    # Download must look like Print: when the server would have to draw the sheets itself (no browser, or a big class on a
+    # small instance), open the print page so the user's own browser saves the PDF.
+    if os.environ.get("PDF_DOWNLOAD_FALLBACK") != "drawn" and (
+            pdf_batches.use_simple_renderer(len(students)) or not html_pdf.engine_available()):
+        conn.close()
+        return redirect(url_for("class_results_print", class_id=class_id, term_id=term["id"], auto=1, save=1))
     if pdf_background_wanted(len(students)):
         conn.close()
         return enqueue_pdf_job("class_results", f"all_results_{class_row['name']}_{term['name']}.pdf".replace(" ", "_"),
                                back_url=url_for("class_results_list", class_id=class_id, term_id=term["id"]),
-                               simple=choose_class_renderer() == "drawn")
+                               simple=pdf_batches.use_simple_renderer(len(students)))
 
     school = get_school(conn, current_school_id())
     logo_path = _stored_path(NS_LOGOS, school["logo_filename"]) if school else None
@@ -10189,26 +10466,14 @@ def class_results_pdf(class_id):
         accent_color=school["result_accent_color"] if school and school["result_accent_color"] else "#0b2a6f",
         name_align=school["name_align"] if school else None,
     )
-    job = request.environ.get(PDF_RENDER_MARK)
-    try:
-        result = build_class_results_pdf(data_list, term, **render_args)
-    except (docengine.LowResources, docengine.Cancelled) as exc:
-        if job is not None:
-            job["error"] = str(exc)
-            return str(exc), 503
-        flash(str(exc), "error")
-        return redirect(url_for("class_results_list", class_id=class_id, term_id=term["id"]))
-    if job is not None and isinstance(result, str):
-        job["file"] = result                                  # the job runner copies it; nothing is read into memory
-        return Response(b"", mimetype="application/pdf")
-    return send_file(result, mimetype="application/pdf", as_attachment=request.args.get("inline") != "1", download_name=fname)
+    buf = build_class_results_pdf(data_list, term, **render_args)
+    return send_file(buf, mimetype="application/pdf", as_attachment=True, download_name=fname)
 
 
 @app.route("/class/<int:class_id>/results_print")
 @login_required()
 def class_results_print(class_id):
-    """Print All / Download All for a whole class: the single print view's own sheet, stylesheet and fit script. The page
-    fetches the sheets a few at a time, so the server never holds the whole class in memory."""
+    """Every student's result on one page, using the same sheet, CSS and fit script as the single print view."""
     conn = get_db()
     denied = require_class_result_access(conn, class_id)
     if denied:
@@ -10219,57 +10484,25 @@ def class_results_print(class_id):
         conn.close()
         flash("No term set yet.", "error")
         return redirect(url_for("dashboard"))
-    if choose_class_renderer() == "browser" and request.args.get("save") != "1":
-        conn.close()            # this host can build the identical PDF itself
-        return redirect(url_for("class_results_pdf", class_id=class_id, term_id=term["id"], inline=1))
-    ids = _class_student_ids(conn, class_id, term)
+    students = conn.execute(
+        "SELECT s.id FROM students s "
+        "LEFT JOIN enrollments e ON e.student_id = s.id AND e.session_id = ? "
+        "WHERE COALESCE(e.class_id, s.class_id) = ? AND s.is_active=1 ORDER BY s.last_name",
+        (term["session_id"], class_id),
+    ).fetchall()
     class_row = conn.execute("SELECT * FROM classes WHERE id=?", (class_id,)).fetchone()
-    if not ids:
+    if not students:
         conn.close()
         flash("No students found for this class/term.", "error")
         return redirect(url_for("class_results_list", class_id=class_id, term_id=term["id"]))
     with reuse_calculations({}):
-        first = build_result_data(conn, ids[0], term["id"])
+        context = _class_sheets_context((build_result_data(conn, row["id"], term["id"]) for row in students), term)
     conn.close()
-    context = dict(first, term=term, student_full_name=student_full_name, total_sheets=len(ids),
-                   sheets_url=url_for("class_results_sheets", class_id=class_id, term_id=term["id"]),
-                   page_title=f"{class_row['name']} — {term['name']} Results", pdf_url="",
-                   back_url=url_for("class_results_list", class_id=class_id, term_id=term["id"]),
-                   autoprint=request.args.get("auto") == "1")
+    back_url = url_for("class_results_list", class_id=class_id, term_id=term["id"])
+    context.update(page_title=f"{class_row['name']} — {term['name']} Results",
+                   pdf_url=url_for("class_results_pdf", class_id=class_id, term_id=term["id"]),
+                   back_url=back_url, autoprint=request.args.get("auto") == "1")
     return render_template("result_print.html", **context)
-
-
-def _class_student_ids(conn, class_id, term):
-    return [r["id"] for r in conn.execute(
-        "SELECT s.id FROM students s LEFT JOIN enrollments e ON e.student_id = s.id AND e.session_id = ? "
-        "WHERE COALESCE(e.class_id, s.class_id) = ? AND s.is_active=1 ORDER BY s.last_name, s.first_name, s.id",
-        (term["session_id"], class_id)).fetchall()]
-
-
-@app.route("/class/<int:class_id>/results_sheets")
-@login_required()
-def class_results_sheets(class_id):
-    """A few finished sheets (HTML) for the class print page."""
-    conn = get_db()
-    denied = require_class_result_access(conn, class_id)
-    if denied:
-        conn.close()
-        return denied
-    term = resolve_term(conn, request.args.get("term_id", type=int))
-    if not term:
-        conn.close()
-        return "No term set.", 404
-    ids = _class_student_ids(conn, class_id, term)
-    offset = max(0, request.args.get("offset", 0, type=int))
-    with reuse_calculations({}):
-        data = [build_result_data(conn, i, term["id"]) for i in ids[offset:offset + 10]]
-    html = "".join(f'<div class="rs-page">{sheet}</div>' for sheet in _class_sheets_context(data, term)["sheets"]) if data else ""
-    conn.close()
-    response = make_response(html)
-    response.headers["X-Total"] = str(len(ids))
-    response.headers["X-Count"] = str(len(data))
-    response.headers["Cache-Control"] = "no-store"
-    return response
 
 
 @app.route("/classes")
@@ -10279,6 +10512,8 @@ def classes_list():
     classes = conn.execute("SELECT * FROM classes WHERE school_id=? ORDER BY name", (current_school_id(),)).fetchall()
     accessible = get_accessible_class_ids(conn, session.get("role"), session.get("position"), session["user_id"])
     conn.close()
+    if session.get("role") == "teacher" and accessible != "all" and not accessible:
+        return forbidden("Class results are available to Class Teachers and senior staff only.")
     return render_template("classes_list.html", classes=classes, accessible=accessible)
 
 
@@ -11452,6 +11687,46 @@ def platform_admin_required(f):
     return wrapped
 
 
+# ---------- PostgreSQL outage: read-only mode (V187) ----------
+# While the app runs on its local SQLite fallback, that file is a stale separate database. Writes there would never reach PostgreSQL,
+# so nothing is written: pages can be read, and changes made on phones wait in their queues and are sent once PostgreSQL is back.
+READ_ONLY_OPEN = ("/login", "/logout", "/api/health", "/api/sync/ping", "/healthz", "/readyz")
+
+
+@app.before_request
+def _read_only_during_outage():
+    import db_failover
+    if not db_failover.in_fallback() or request.method in ("GET", "HEAD", "OPTIONS") or request.path in READ_ONLY_OPEN:
+        return None
+    message = "The main database is unavailable, so the system is read-only for now. Changes made on a phone are kept and sent automatically when it returns."
+    if request.path.startswith("/api/") or request.is_json:
+        resp = jsonify(ok=False, read_only=True, error=message)
+    else:
+        resp = app.response_class(f"<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+                                  f"<title>Read-only</title><body style='font-family:system-ui;padding:24px'><h1>Read-only for now</h1><p>{message}</p>"
+                                  f"<p><a href='/dashboard'>Back</a></p>", mimetype="text/html")
+    resp.status_code = 503
+    resp.headers["Retry-After"] = "30"
+    return resp
+
+
+app.before_request_funcs[None].remove(_read_only_during_outage)
+_hooks = app.before_request_funcs[None]
+_hooks.insert(next((i + 1 for i, f in enumerate(_hooks) if f.__module__ == "backup_restore"), 0), _read_only_during_outage)      # before the CSRF and login checks: a refused write changes nothing
+
+
+@app.context_processor
+def _read_only_flag():
+    import db_failover
+    on = db_failover.in_fallback()
+    return {"read_only_mode": on, "snapshot_time": fallback_snapshot.taken_at(_INSTANCE_DIR) if on else None}
+
+
+import perf_monitor
+from db import use_postgres as _use_postgres, DB_PATH as _DB_PATH
+perf_monitor.register(app, get_db, platform_admin_required, _use_postgres, _DB_PATH)
+
+
 @app.route("/platform/login", methods=["GET", "POST"])
 @rate_limit(max_attempts=10, window_seconds=300)
 def platform_login():
@@ -12056,7 +12331,7 @@ def billing_email_preferences():
     enabled = 1 if request.form.get("billing_email_notifications") else 0
     conn = get_db()
     conn.execute("UPDATE schools SET billing_email_notifications=? WHERE id=?", (enabled, school_id))
-    log_audit(conn, session.get("user_id"), "billing_email_preference_changed", details=f"Billing email notifications {'enabled' if enabled else 'disabled'}", school_id=school_id)
+    log_audit(conn, session.get("role"), session.get("name"), "billing_email_preference_changed", details=f"Billing email notifications {'enabled' if enabled else 'disabled'}", school_id=school_id)
     conn.commit(); conn.close()
     flash("Billing email notifications updated.", "success")
     return redirect(url_for("school_billing_portal"))
@@ -13082,7 +13357,9 @@ def admin_role_permissions(assignment_id):
     if not ra:
         conn.close(); flash("Role assignment not found.","error"); return redirect(url_for("admin_roles"))
     allowed=set(ROLE_CATALOG.get(ra['role'],[])); requested=set(request.form.getlist('permissions')) & allowed
-    conn.execute("DELETE FROM role_assignment_permissions WHERE assignment_id=?",(assignment_id,))
+    # only the ticks shown on screen are changed; stored values for the hidden ones are left as they are
+    requested &= set(ROLE_SCREEN_PERMISSIONS)
+    conn.execute(f"DELETE FROM role_assignment_permissions WHERE assignment_id=? AND permission IN ({','.join('?'*len(ROLE_SCREEN_PERMISSIONS))})",(assignment_id,*ROLE_SCREEN_PERMISSIONS))
     for perm in sorted(requested): conn.execute("INSERT INTO role_assignment_permissions (assignment_id,permission,granted) VALUES (?,?,1)",(assignment_id,perm))
     conn.execute("INSERT INTO role_assignment_audit (assignment_id,user_id,school_id,actor_user_id,actor_name,action,previous_role,new_role,approval_status,reason) VALUES (?,?,?,?,?,?,?,?,?,?)",(assignment_id,ra['user_id'],sid,session['user_id'],session.get('name'),'permissions_changed',ra['role'],ra['role'],'approved','Permissions updated by School Admin'))
     conn.commit(); conn.close(); flash("Permissions updated.","success"); return redirect(url_for("admin_roles"))
@@ -13174,6 +13451,9 @@ def platform_role_revoke(assignment_id):
     flash("Role assignment revoked.", "success")
     return redirect(url_for("platform_roles"))
 
+ROLE_SCREEN_PERMISSIONS = ("view", "create", "edit", "delete", "manage_users")   # the ticks that the code actually checks
+
+
 @app.route("/admin/roles")
 @login_required("admin","sub_admin")
 def admin_roles():
@@ -13185,8 +13465,11 @@ def admin_roles():
         FROM role_assignments ra JOIN users u ON u.id=ra.user_id
         WHERE ra.school_id=? ORDER BY ra.id DESC
     """,(sid,)).fetchall()
+    saved_perms = {}
+    for r in conn.execute("SELECT p.assignment_id, p.permission FROM role_assignment_permissions p JOIN role_assignments ra ON ra.id=p.assignment_id WHERE ra.school_id=? AND p.granted=1", (sid,)):
+        saved_perms.setdefault(r["assignment_id"], []).append(r["permission"])
     conn.close()
-    return render_template("admin_roles.html", users=users, assignments=assignments,
+    return render_template("admin_roles.html", saved_perms=saved_perms, users=users, assignments=assignments,
                            roles=assignable_roles(), levels=SCHOOL_LEVELS)
 
 @app.route("/admin/roles", methods=["POST"])

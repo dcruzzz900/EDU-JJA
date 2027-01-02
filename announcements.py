@@ -239,7 +239,7 @@ def register_announcements(app, h):
         conn = get_db()
         if request.method == "POST":
             if request.form.get("act") == "remove":
-                conn.execute("UPDATE announcements SET is_active=0 WHERE id=? AND created_by_label LIKE 'Platform Admin%'", (request.form.get("id", type=int),))
+                conn.execute("UPDATE announcements SET is_active=0 WHERE id=? AND created_by_label LIKE ?", (request.form.get("id", type=int), "Platform Admin%"))
                 conn.commit()
                 flash("Announcement removed.", "success")
             else:

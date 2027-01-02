@@ -2038,6 +2038,7 @@ def _run_migrations_with_lock(conn):
                 os.environ["LAST_MIGRATION_BACKUP"] = backup
             run_migrations(conn)
             ensure_sqlite_performance_indexes(conn)
+            refresh_sqlite_statistics(conn)
         finally:
             try:
                 import fcntl
@@ -2206,6 +2207,13 @@ def seed(conn):
 
 
 def grade_for(score, conn, school_id):
+    try:                                                   # V167: a published result keeps its grade scale
+        from flask import g, has_app_context               # imported here so db.py stays loadable without Flask
+        bands = g.get("frozen_grades") if has_app_context() else None
+    except ImportError:
+        bands = None
+    if bands:
+        return next(((b[2], b[3]) for b in bands if b[0] <= score <= b[1]), ("-", "-"))
     row = conn.execute(
         "SELECT grade, remark FROM grade_scale WHERE school_id=? AND ? BETWEEN min_score AND max_score",
         (school_id, score),
@@ -3941,6 +3949,7 @@ def migration_062_v63_spec(conn):
     conn.execute("CREATE INDEX IF NOT EXISTS idx_attendance_audit_scope ON attendance_audit(school_id, subject_type, attendance_date)")
     _append_only(conn, "attendance_audit")
 
+
     # ---- student status history + school-defined statuses ------------------------------------------------------
     conn.execute("""CREATE TABLE IF NOT EXISTS student_status_history (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -3973,6 +3982,22 @@ def migration_062_v63_spec(conn):
 
 
 STEPS.append(("spec_workflow_attendance_status_v63", migration_062_v63_spec))
+
+
+def migration_library_inventory(conn):
+    # ---- library and inventory (V175): new tables only ----------------------------------------------------------
+    for ddl in (
+        "library_books (id INTEGER PRIMARY KEY AUTOINCREMENT, school_id INTEGER NOT NULL, title TEXT NOT NULL, author TEXT, code TEXT, copies INTEGER NOT NULL DEFAULT 1, is_active INTEGER NOT NULL DEFAULT 1)",
+        "library_loans (id INTEGER PRIMARY KEY AUTOINCREMENT, school_id INTEGER NOT NULL, book_id INTEGER NOT NULL, borrower_ref TEXT NOT NULL, borrower_name TEXT NOT NULL, issued_on TEXT NOT NULL, due_on TEXT NOT NULL, returned_on TEXT)",
+        "inventory_items (id INTEGER PRIMARY KEY AUTOINCREMENT, school_id INTEGER NOT NULL, name TEXT NOT NULL, category TEXT, location TEXT, quantity INTEGER NOT NULL DEFAULT 0, reorder_level INTEGER NOT NULL DEFAULT 0, is_active INTEGER NOT NULL DEFAULT 1)",
+        "inventory_movements (id INTEGER PRIMARY KEY AUTOINCREMENT, school_id INTEGER NOT NULL, item_id INTEGER NOT NULL, amount INTEGER NOT NULL, note TEXT, by_name TEXT, moved_on TEXT NOT NULL)",
+    ):
+        conn.execute("CREATE TABLE IF NOT EXISTS " + ddl)
+    conn.execute("CREATE TABLE IF NOT EXISTS staff_access (school_id INTEGER NOT NULL, user_id INTEGER NOT NULL, permission TEXT NOT NULL, PRIMARY KEY (school_id, user_id, permission))")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_library_loans_open ON library_loans(school_id, book_id, returned_on)")
+
+
+STEPS.append(("library_inventory_v175", migration_library_inventory))
 
 
 # ---------------------------------------------------------------------------
@@ -4567,6 +4592,17 @@ SQLITE_PERFORMANCE_INDEXES = (
     ("idx_students_school_active_name", "students", "school_id, is_active, last_name"),  # school-wide student lists
     ("idx_students_lower_username", "students", "lower(username)"),                      # case-insensitive username checks
 )
+
+
+def refresh_sqlite_statistics(conn):
+    """Re-measure table sizes at start-up. Statistics saved while a table was tiny make SQLite keep reading the whole
+    table after it has grown. analysis_limit bounds the work on large databases."""
+    try:
+        conn.execute("PRAGMA analysis_limit=1000")
+        conn.execute("ANALYZE")
+        conn.commit()
+    except sqlite3.OperationalError:          # another process is writing: the next start-up does it
+        conn.rollback()
 
 
 def ensure_sqlite_performance_indexes(conn):

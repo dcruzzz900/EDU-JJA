@@ -15,8 +15,14 @@ import contextvars
 import json
 import logging
 import os
+import shutil
 import sqlite3
 import time
+from collections import deque
+
+from flask import flash, g, redirect, render_template, request, url_for
+
+import restore_drill
 
 MONITORED = frozenset({
     "result", "broadsheet", "result_display_settings", "result_display_settings_preview", "score_overview",
@@ -119,3 +125,89 @@ def init(app) -> None:
     app.after_request(finish)
     app.teardown_request(done)
     got_request_exception.connect(failed, app, weak=False)
+
+
+# ---------- request figures and the platform Performance page (V179) ----------
+SLOW_MS = 1500
+_recent = deque(maxlen=2000)          # (rule, milliseconds, status); rules only, never ids, names or query strings
+_started = time.time()
+
+
+def summary(rows):
+    times = sorted(r[1] for r in rows)
+    pick = lambda q: round(times[min(len(times) - 1, int(q * len(times)))]) if times else 0
+    by_rule = {}
+    for rule, ms, _status in rows:
+        by_rule.setdefault(rule, []).append(ms)
+    slowest = sorted(((r, len(v), round(sum(v) / len(v)), round(max(v))) for r, v in by_rule.items()), key=lambda x: -x[2])[:10]
+    return {"count": len(rows), "errors": sum(1 for r in rows if r[2] >= 500), "p50": pick(0.5), "p95": pick(0.95), "slowest": slowest,
+            "up_minutes": round((time.time() - _started) / 60)}
+
+
+def register(app, get_db, platform_admin_required, use_postgres, data_path):
+    @app.before_request
+    def _timer():
+        g.sh_started = time.perf_counter()
+
+    @app.after_request
+    def _measure(response):
+        if request.endpoint == "static":
+            if response.status_code in (200, 304):       # short and safe: file names are not versioned
+                response.headers["Cache-Control"] = "public, max-age=600, stale-while-revalidate=86400"
+            return response
+        started = g.pop("sh_started", None)
+        if started is not None:
+            ms = (time.perf_counter() - started) * 1000
+            rule = request.url_rule.rule if request.url_rule else "(not found)"
+            _recent.append((rule, ms, response.status_code))
+            if ms >= SLOW_MS:
+                app.logger.warning("slow request %s %s %sms status=%s", request.method, rule, round(ms), response.status_code)
+        return response
+
+    @app.route("/platform/performance/restore-drill", methods=["POST"])
+    @platform_admin_required
+    def platform_restore_drill():
+        if use_postgres():
+            flash("The restore test covers SQLite backups. Test PostgreSQL restores with your database provider.", "error")
+        else:
+            result = restore_drill.run(data_path, os.path.dirname(data_path))
+            app.logger.warning("restore drill: %s", result["message"])
+            flash(result["message"], "success" if result["ok"] else "error")
+        return redirect(url_for("platform_performance"))
+
+    @app.route("/platform/performance/refresh-fallback", methods=["POST"])
+    @platform_admin_required
+    def platform_refresh_fallback():
+        import fallback_snapshot
+        if not use_postgres():
+            flash("There is no PostgreSQL to copy from: this site runs on SQLite.", "error")
+        else:
+            done, message = fallback_snapshot.refresh_from_postgres(os.path.dirname(data_path))
+            flash(message, "success" if done else "error")
+        return redirect(url_for("platform_performance"))
+
+    @app.route("/platform/performance")
+    @platform_admin_required
+    def platform_performance():
+        db = {"kind": "PostgreSQL" if use_postgres() else "SQLite", "ms": None, "size_mb": None, "conflicts": None}
+        began = time.perf_counter()
+        try:
+            conn = get_db()
+            try:
+                conn.execute("SELECT 1").fetchone()
+                db["ms"] = round((time.perf_counter() - began) * 1000)
+                if use_postgres():
+                    db["size_mb"] = round(conn.execute("SELECT pg_database_size(current_database()) AS n").fetchone()["n"] / 1048576, 1)
+                elif os.path.isfile(data_path):
+                    db["size_mb"] = round(os.path.getsize(data_path) / 1048576, 1)
+                db["conflicts"] = conn.execute("SELECT COUNT(*) AS n FROM sync_conflicts").fetchone()["n"]
+            finally:
+                conn.close()
+        except Exception:
+            app.logger.warning("performance page: database check failed", exc_info=True)
+        folder = os.path.dirname(data_path) or "."
+        disk = shutil.disk_usage(folder) if os.path.isdir(folder) else None
+        import fallback_snapshot
+        return render_template("platform_performance.html", web=summary(list(_recent)), db=db, fallback_time=fallback_snapshot.taken_at(os.path.dirname(data_path)),
+                               disk_pct=round(100 * disk.used / disk.total) if disk else None,
+                               disk_free_mb=round(disk.free / 1048576) if disk else None)
