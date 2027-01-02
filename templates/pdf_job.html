@@ -9,7 +9,10 @@
   {% if request.args.get('simple') %}<p class="small text-muted">Large class: this file is made with the lighter PDF maker. It uses your selected design, but spacing and fonts can differ slightly from the on-screen sheet.</p>{% endif %}
   <form method="post" action="{{ url_for('pdf_job_retry', job_id=job.id) }}" id="pdf-job-retry" style="display:{{ 'block' if job.status == 'failed' else 'none' }};margin:0 0 .6rem">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn btn-primary" type="submit">Try again</button></form>
+  <form method="post" action="{{ url_for('pdf_job_cancel', job_id=job.id) }}" id="pdf-job-cancel" style="display:{{ 'block' if job.status in ('queued','processing') and not emailing else 'none' }};margin:0 0 .6rem">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn" type="submit">Cancel</button></form>
   <p id="pdf-job-actions" style="margin:0">
+    <a class="btn btn-gold" id="pdf-job-print" href="{{ url_for('pdf_job_download', job_id=job.id, inline=1) }}" target="_blank" rel="noopener" style="display:none">Open to print</a>
     <a class="btn btn-primary" id="pdf-job-download" href="{{ url_for('pdf_job_download', job_id=job.id) }}" style="display:none">&#11015; Download PDF</a>
     <a class="btn" id="pdf-job-back" href="{{ back_url or url_for('dashboard') }}">Back</a>
   </p>
@@ -26,7 +29,7 @@
       .then(function(r){ if(!r.ok) throw new Error(r.status); return r.json(); })
       .then(function(j){
         if(j.status==='completed' && box.dataset.email){ var r=j.result||{}; show('Sent '+r.sent+' result(s). '+r.no_email+' student(s) have no parent email.'); return; }
-        if(j.status==='completed'){ show('Your PDF is ready.'); dl.style.display='inline-block'; window.location.href=box.dataset.downloadUrl; return; }
+        if(j.status==='completed'){ var pr=document.getElementById('pdf-job-print'); show('Your PDF is ready.'); dl.style.display=pr.style.display='inline-block'; document.getElementById('pdf-job-cancel').style.display='none'; window.location.href={{ 'pr.href' if want_print else 'box.dataset.downloadUrl' }}; return; }
         if(j.status==='failed'){ show(j.error||(box.dataset.email?'Sending stopped. Please try again.':'The PDF could not be prepared. Please try again.')); document.getElementById('pdf-job-retry').style.display='block'; return; }
         show(j.status!=='processing' ? 'Waiting for its turn\u2026' : j.progress ? j.progress.done+' of '+j.progress.total+(box.dataset.email?' emails done\u2026':' students prepared\u2026') : (box.dataset.email?'Sending\u2026':'Rendering the pages\u2026'));
         delay=Math.min(5000, delay+500); setTimeout(poll, delay);
