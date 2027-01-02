@@ -6,6 +6,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.environ["DATA_DIR"] = tempfile.mkdtemp(prefix="v104_")
 sys.path.insert(0, ROOT); sys.path.insert(0, os.path.join(ROOT, "tests")); os.chdir(ROOT)
 import app as A, html_pdf, wf_helper as W
+os.environ["PDF_DOWNLOAD_FALLBACK"] = "drawn"   # checks the server-drawn (ReportLab) sheets
 import announcements as ANN
 from db import get_db
 from werkzeug.security import generate_password_hash

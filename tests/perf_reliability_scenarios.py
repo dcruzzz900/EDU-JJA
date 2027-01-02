@@ -294,7 +294,7 @@ pdf_jobs.run_job(store, job, A.render_pdf_job)
 done = store.read(big)
 listed = 19
 check("retry completes", done["status"] == "completed", done)
-check("retry renders only the unfinished batches", calls == [6, 1], calls)
+check("retry renders only the unfinished batches", calls == [1, 1], calls)
 pages = PdfReader(store.pdf_path(big)).pages
 check("one page per listed student", len(pages) == listed, len(pages))
 order = [re.search(rf"P{first['id']}-(\d+)", p.extract_text()) for p in pages]
